@@ -168,9 +168,8 @@ async fn client_webtransport(server_port: u16, dns_resolver: DnsResolver) -> Cli
     .unwrap()
 }
 
-/// Not a fixture, as the port to dial is only known once the server fixture has picked one.
-async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
-    let client_config = ClientConfig {
+fn client_config_ws(server_port: u16, dns_resolver: DnsResolver) -> ClientConfig {
+    ClientConfig {
         remote_addr: TransportAddr::new(TransportScheme::Ws, Host::Ipv4(Ipv4Addr::LOCALHOST), server_port, None)
             .unwrap(),
         socket_so_mark: SoMark::new(None),
@@ -185,10 +184,13 @@ async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
         dns_resolver,
         http_proxy: None,
         webtransport: None,
-    };
+    }
+}
 
+/// Not a fixture, as the port to dial is only known once the server fixture has picked one.
+async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
     Client::new(
-        client_config,
+        client_config_ws(server_port, dns_resolver),
         1,
         Duration::from_secs(1),
         Duration::from_secs(1),
@@ -399,6 +401,159 @@ async fn test_reverse_tunnel_timeout_recovers(
     assert_eq!(&buf, b"new session");
 }
 
+/// Regression test for https://github.com/erebe/wstunnel/issues/569
+///
+/// While the server is unreachable, closing the local peer must cancel the pending upstream
+/// connect/retry loop instead of keeping the accepted socket until the maximum backoff expires.
+#[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+#[serial]
+async fn test_closed_local_socket_cancels_pending_upstream_connect(dns_resolver: DnsResolver) {
+    init_log_capture();
+
+    let (dead_upstream, _) = free_addr();
+    let client = Client::new(
+        client_config_ws(dead_upstream.port(), dns_resolver),
+        0,
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        DefaultTokioExecutor::default(),
+    )
+    .await
+    .unwrap();
+
+    let local_listener = TcpListener::bind(free_addr().0).await.unwrap();
+    let mut local_peer = TcpStream::connect(local_listener.local_addr().unwrap()).await.unwrap();
+    let (accepted, _) = local_listener.accept().await.unwrap();
+    let tunnel = tokio::spawn({
+        let remote_addr = RemoteAddr {
+            protocol: LocalProtocol::Tcp { proxy_protocol: false },
+            host: Host::Ipv4(Ipv4Addr::LOCALHOST),
+            port: 80,
+        };
+        let request_id = uuid::Uuid::now_v7();
+        async move {
+            client
+                .connect_to_server(request_id, &remote_addr, accepted.into_split())
+                .await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        count_upstream_attempts(dead_upstream.port()) > 0,
+        "the test must observe at least one upstream connection attempt"
+    );
+
+    local_peer.shutdown().await.unwrap();
+    drop(local_peer);
+
+    let mut tunnel = tunnel;
+    let tunnel_result = tokio::time::timeout(Duration::from_millis(500), &mut tunnel)
+        .await
+        .expect("closing the local peer must cancel the pending upstream connection");
+    assert!(
+        matches!(tunnel_result, Ok(Err(_))),
+        "the tunnel task must finish by dropping the closed local connection: {tunnel_result:?}"
+    );
+
+    let attempts_when_finished = count_upstream_attempts(dead_upstream.port());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        count_upstream_attempts(dead_upstream.port()),
+        attempts_when_finished,
+        "upstream retries must stop once the local peer is gone"
+    );
+}
+
+fn count_upstream_attempts(port: u16) -> usize {
+    CAPTURED_LOGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(&format!("Opening TCP connection to 127.0.0.1:{port}")))
+        .count()
+}
+
+async fn socks5_start_connect(stream: &mut TcpStream, dst_ip: Ipv4Addr, dst_port: u16) {
+    stream.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [0x05, 0x00], "server must select no-auth");
+
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&dst_ip.octets());
+    req.extend_from_slice(&dst_port.to_be_bytes());
+    stream.write_all(&req).await.unwrap();
+}
+
+/// Same regression as the TCP case, through the deferred SOCKS5 handshake: the real read half is
+/// still owned by the protocol object while the upstream connect is pending.
+#[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+#[serial]
+async fn test_closed_socks5_socket_cancels_pending_upstream_connect(dns_resolver: DnsResolver) {
+    init_log_capture();
+
+    let (dead_upstream, _) = free_addr();
+    let client = Client::new(
+        client_config_ws(dead_upstream.port(), dns_resolver.clone()),
+        0,
+        Duration::from_secs(30),
+        Duration::from_secs(1),
+        DefaultTokioExecutor::default(),
+    )
+    .await
+    .unwrap();
+
+    let (socks_addr, socks_host) = free_addr();
+    let mut listener = Socks5DownstreamListener::new(socks_addr, None, None).await.unwrap();
+    let mut local_peer = protocols::tcp::connect(
+        &socks_host,
+        socks_addr.port(),
+        SoMark::new(None),
+        Duration::from_secs(1),
+        &dns_resolver,
+    )
+    .await
+    .unwrap();
+    let ((), cnx) = tokio::join!(socks5_start_connect(&mut local_peer, Ipv4Addr::LOCALHOST, 80), listener.next());
+    let (cnx_stream, remote_addr) = cnx.unwrap().unwrap();
+
+    let tunnel = tokio::spawn(async move {
+        client
+            .connect_to_server(uuid::Uuid::now_v7(), &remote_addr, cnx_stream)
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        count_upstream_attempts(dead_upstream.port()) > 0,
+        "the test must observe at least one upstream connection attempt"
+    );
+
+    local_peer.shutdown().await.unwrap();
+    drop(local_peer);
+
+    let mut tunnel = tunnel;
+    let tunnel_result = tokio::time::timeout(Duration::from_millis(500), &mut tunnel)
+        .await
+        .expect("closing the SOCKS5 peer must cancel the pending upstream connection");
+    assert!(
+        matches!(tunnel_result, Ok(Err(_))),
+        "the tunnel task must finish by dropping the closed local connection: {tunnel_result:?}"
+    );
+
+    let attempts_when_finished = count_upstream_attempts(dead_upstream.port());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        count_upstream_attempts(dead_upstream.port()),
+        attempts_when_finished,
+        "upstream retries must stop once the local peer is gone"
+    );
+}
 #[rstest]
 #[timeout(Duration::from_secs(5))]
 #[tokio::test]
