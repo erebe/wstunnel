@@ -17,6 +17,7 @@ use log::debug;
 use std::cmp::min;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::oneshot;
@@ -79,8 +80,10 @@ pub struct Client<E: TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<ClientConfig>,
     pub cnx_pool: bb8::Pool<L4StreamManager>,
     cnx_manager: L4StreamManager,
+    connection_min_idle: u32,
     connection_retry_max_backoff: Duration,
     reverse_tunnel_connection_retry_max_backoff: Duration,
+    idle_replenishments_in_flight: Arc<AtomicUsize>,
     _tls_reloader: Arc<TlsReloader>,
     pub(crate) executor: E,
 }
@@ -110,11 +113,40 @@ impl<E: TokioExecutorRef> Client<E> {
             config,
             cnx_pool,
             cnx_manager: cnx,
+            connection_min_idle,
             connection_retry_max_backoff,
             reverse_tunnel_connection_retry_max_backoff,
+            idle_replenishments_in_flight: Arc::new(AtomicUsize::new(0)),
             _tls_reloader: Arc::new(tls_reloader),
             executor,
         })
+    }
+
+    fn replenish_idle_connections(&self) {
+        if self.connection_min_idle == 0 {
+            return;
+        }
+
+        let in_flight = self.idle_replenishments_in_flight.load(Ordering::Relaxed) as u32;
+        let missing = self
+            .connection_min_idle
+            .saturating_sub(self.cnx_pool.state().idle_connections + in_flight);
+        for _ in 0..missing {
+            let pool = self.cnx_pool.clone();
+            let manager = self.cnx_manager.clone();
+            let max_backoff = self.connection_retry_max_backoff;
+            let in_flight = self.idle_replenishments_in_flight.clone();
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            let in_flight_on_drop = scopeguard::guard((), move |_| {
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+            });
+            self.executor.spawn(async move {
+                let _in_flight_on_drop = in_flight_on_drop;
+                if let Ok(cnx) = manager.connect_with_retry(max_backoff).await {
+                    let _ = pool.add(cnx);
+                }
+            });
+        }
     }
 
     /// Get a server connection without letting bb8 start its detached retry loop.
@@ -141,6 +173,8 @@ impl<E: TokioExecutorRef> Client<E> {
             .connect_with_retry(self.connection_retry_max_backoff)
             .await
             .context("failed to connect to the server")?;
+
+        self.replenish_idle_connections();
 
         // Webtransport sessions are multiplexed and normally live in the pool. A session dialled
         // outside bb8 still needs to be parked there, or every tunnel would open a new QUIC session.
