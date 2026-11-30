@@ -136,10 +136,19 @@ impl<E: TokioExecutorRef> Client<E> {
             return Ok(pooled_cnx.take());
         }
 
-        self.cnx_manager
+        let cnx = self
+            .cnx_manager
             .connect_with_retry(self.connection_retry_max_backoff)
             .await
-            .context("failed to connect to the server")
+            .context("failed to connect to the server")?;
+
+        // Webtransport sessions are multiplexed and normally live in the pool. A session dialled
+        // outside bb8 still needs to be parked there, or every tunnel would open a new QUIC session.
+        if let Some(session) = cnx.as_ref().and_then(|cnx| cnx.as_ref().right()).cloned() {
+            let _ = self.cnx_pool.add(Some(Either::Right(session)));
+        }
+
+        Ok(cnx)
     }
 
     pub async fn connect_to_server<R, W>(
