@@ -1,7 +1,7 @@
 use crate::executor::{DefaultTokioExecutor, TokioExecutorRef};
 use crate::tunnel;
 use crate::tunnel::client::ClientConfig;
-use crate::tunnel::client::connection_pool::L4StreamManager;
+use crate::tunnel::client::connection_pool::{L4Connection, L4StreamManager};
 use crate::tunnel::downstream_listeners::{DownstreamListener, DownstreamRead, DownstreamWrite};
 use crate::tunnel::tls_reloader::TlsReloader;
 use crate::tunnel::transport::io::{TransportReader, TransportWriter};
@@ -9,22 +9,77 @@ use crate::tunnel::transport::{TransportScheme, jwt_token_to_tunnel};
 use crate::tunnel::upstream_connectors::UpstreamConnector;
 use crate::tunnel::{LocalProtocol, RemoteAddr};
 use anyhow::Context;
-use futures_util::pin_mut;
+use bytes::{Buf, BytesMut};
+use either::Either;
+use futures_util::{FutureExt, pin_mut};
 use hyper::header::COOKIE;
 use log::debug;
 use std::cmp::min;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tracing::{Instrument, Level, Span, error, event, span};
 use url::Host;
 use uuid::Uuid;
 
+/// Read half of a local stream with a small read-ahead buffer.
+///
+/// While the upstream tunnel is still connecting, the client reads local bytes into `read_buf`
+/// instead of consuming them. This lets it observe a peer EOF without losing payload that must
+/// be forwarded once the tunnel is established.
+struct ReadAhead<R> {
+    inner: Pin<Box<R>>,
+    read_buf: BytesMut,
+}
+
+impl<R> ReadAhead<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            read_buf: BytesMut::new(),
+        }
+    }
+}
+
+impl<R: AsyncRead> ReadAhead<R> {
+    async fn read_until_close(&mut self) -> std::io::Result<()> {
+        let mut buf = vec![0; 16 * 1024];
+        loop {
+            let read_len = self.inner.read(&mut buf).await?;
+            if read_len == 0 {
+                return Ok(());
+            }
+            self.read_buf.extend_from_slice(&buf[..read_len]);
+        }
+    }
+}
+
+impl<R: AsyncRead> AsyncRead for ReadAhead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if !self.read_buf.is_empty() {
+            let copy_len = min(self.read_buf.len(), buf.remaining());
+            buf.put_slice(&self.read_buf[..copy_len]);
+            self.read_buf.advance(copy_len);
+            return std::task::Poll::Ready(Ok(()));
+        }
+
+        self.inner.as_mut().poll_read(cx, buf)
+    }
+}
+
 #[derive(Clone)]
 pub struct Client<E: TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<ClientConfig>,
     pub cnx_pool: bb8::Pool<L4StreamManager>,
+    cnx_manager: L4StreamManager,
+    connection_retry_max_backoff: Duration,
     reverse_tunnel_connection_retry_max_backoff: Duration,
     _tls_reloader: Arc<TlsReloader>,
     pub(crate) executor: E,
@@ -48,16 +103,43 @@ impl<E: TokioExecutorRef> Client<E> {
             .max_lifetime(Some(Duration::from_secs(30)))
             .connection_timeout(connection_retry_max_backoff)
             .retry_connection(true)
-            .build(cnx)
+            .build(cnx.clone())
             .await?;
 
         Ok(Self {
             config,
             cnx_pool,
+            cnx_manager: cnx,
+            connection_retry_max_backoff,
             reverse_tunnel_connection_retry_max_backoff,
             _tls_reloader: Arc::new(tls_reloader),
             executor,
         })
+    }
+
+    /// Get a server connection without letting bb8 start its detached retry loop.
+    ///
+    /// An idle pooled connection can be checked out synchronously. When there is none, the retry
+    /// loop is driven by `connect_with_retry` in the caller's future instead: if that future is
+    /// dropped (for example because the local peer went away), every pending and future upstream
+    /// attempt is dropped with it.
+    pub(crate) async fn server_connection(&self) -> anyhow::Result<L4Connection> {
+        if self.cnx_pool.state().idle_connections > 0
+            && let Some(Ok(mut pooled_cnx)) = self.cnx_pool.get().now_or_never()
+        {
+            // Webtransport sessions are multiplexed: clone the session and leave the pooled one
+            // in place. TCP/TLS streams are single-use, so take them out exactly as the transport
+            // connectors used to do.
+            if let Some(session) = pooled_cnx.as_ref().and_then(|cnx| cnx.as_ref().right()).cloned() {
+                return Ok(Some(Either::Right(session)));
+            }
+            return Ok(pooled_cnx.take());
+        }
+
+        self.cnx_manager
+            .connect_with_retry(self.connection_retry_max_backoff)
+            .await
+            .context("failed to connect to the server")
     }
 
     pub async fn connect_to_server<R, W>(
@@ -70,40 +152,63 @@ impl<E: TokioExecutorRef> Client<E> {
         R: DownstreamRead,
         W: DownstreamWrite,
     {
+        let (local_rx, mut local_tx) = duplex_stream;
+        let mut local_rx = ReadAhead::new(local_rx);
+
         // Connect to server with the correct protocol. Capture the result instead of `?`-ing it: on
         // failure we must still acknowledge the local handshake (e.g. send a SOCKS5 error reply)
         // before bubbling the error up.
-        let connect_result = match self.config.remote_addr.scheme() {
-            TransportScheme::Ws | TransportScheme::Wss => {
-                tunnel::transport::websocket::connect(request_id, self, remote_cfg)
+        let connect = async {
+            match self.config.remote_addr.scheme() {
+                TransportScheme::Ws | TransportScheme::Wss => {
+                    tunnel::transport::websocket::connect(request_id, self, remote_cfg)
+                        .await
+                        .map(|(r, w, response)| {
+                            (TransportReader::Websocket(r), TransportWriter::Websocket(w), response)
+                        })
+                }
+                TransportScheme::Http | TransportScheme::Https => {
+                    tunnel::transport::http2::connect(request_id, self, remote_cfg)
+                        .await
+                        .map(|(r, w, response)| (TransportReader::Http2(r), TransportWriter::Http2(w), response))
+                }
+                TransportScheme::Wts => tunnel::transport::webtransport::connect(request_id, self, remote_cfg)
                     .await
-                    .map(|(r, w, response)| (TransportReader::Websocket(r), TransportWriter::Websocket(w), response))
+                    .map(|(r, w, response)| {
+                        if matches!(remote_cfg.protocol, LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. }) {
+                            (
+                                TransportReader::WebTransportUdp(Box::new(r.into_udp_stream())),
+                                TransportWriter::WebTransportUdp(Box::new(w.into_udp_stream())),
+                                response,
+                            )
+                        } else {
+                            (
+                                TransportReader::WebTransport(Box::new(r)),
+                                TransportWriter::WebTransport(Box::new(w)),
+                                response,
+                            )
+                        }
+                    }),
             }
-            TransportScheme::Http | TransportScheme::Https => {
-                tunnel::transport::http2::connect(request_id, self, remote_cfg)
-                    .await
-                    .map(|(r, w, response)| (TransportReader::Http2(r), TransportWriter::Http2(w), response))
-            }
-            TransportScheme::Wts => tunnel::transport::webtransport::connect(request_id, self, remote_cfg)
-                .await
-                .map(|(r, w, response)| {
-                    if matches!(remote_cfg.protocol, LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. }) {
-                        (
-                            TransportReader::WebTransportUdp(Box::new(r.into_udp_stream())),
-                            TransportWriter::WebTransportUdp(Box::new(w.into_udp_stream())),
-                            response,
-                        )
-                    } else {
-                        (
-                            TransportReader::WebTransport(Box::new(r)),
-                            TransportWriter::WebTransport(Box::new(w)),
-                            response,
-                        )
-                    }
-                }),
         };
 
-        let (local_rx, mut local_tx) = duplex_stream;
+        // A local client that gives up while the server is unreachable must not leave its socket
+        // parked in CLOSE-WAIT for the whole retry backoff. Read into `local_rx` while connecting:
+        // EOF cancels the connect future (including its retry loop), while any payload read in the
+        // meantime remains buffered in `local_rx` and is forwarded if the connect wins the race.
+        let local_half_close_is_meaningful = !matches!(
+            remote_cfg.protocol,
+            LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. } | LocalProtocol::ReverseUdp { .. }
+        );
+        let connect_result = tokio::select! {
+            connect_result = connect => connect_result,
+            closed = local_rx.read_until_close(), if local_half_close_is_meaningful => {
+                return match closed {
+                    Ok(()) => Err(anyhow::anyhow!("local peer closed before the tunnel was established")),
+                    Err(err) => Err(anyhow::Error::new(err).context("cannot read from local peer while establishing the tunnel")),
+                };
+            }
+        };
 
         // Acknowledge the tunnel outcome to the local client (no-op for protocols without a
         // handshake). A successful transport connect means the server accepted the request and

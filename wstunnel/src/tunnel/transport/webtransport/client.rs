@@ -78,17 +78,11 @@ pub async fn connect(
     // CONNECT are all already done, and with --connection-min-idle they happened before this tunnel
     // was even requested. The session is cloned rather than taken, so it stays in the pool and
     // every later tunnel multiplexes another stream over the same one.
-    let session = {
-        let pooled_cnx = match client.cnx_pool.get().await {
-            Ok(cnx) => Ok(cnx),
-            Err(err) => Err(anyhow!("failed to get a connection to the server from the pool: {err:?}")),
-        }?;
-        pooled_cnx
-            .as_ref()
-            .and_then(|cnx| cnx.as_ref().right())
-            .cloned()
-            .ok_or_else(|| anyhow!("the connection pool did not return a webtransport session for a wts:// server"))?
-    };
+    let session = client
+        .server_connection()
+        .await?
+        .and_then(|cnx| cnx.right())
+        .ok_or_else(|| anyhow!("the connection pool did not return a webtransport session for a wts:// server"))?;
 
     let (mut send, mut recv) = session
         .open_bi()

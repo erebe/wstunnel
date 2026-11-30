@@ -10,12 +10,15 @@ use either::Either;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tracing::{instrument, warn};
 use url::Host;
 use web_transport_quinn::Session;
 
 #[derive(Clone)]
 pub struct L4StreamManager(Arc<ClientConfig>);
+
+pub type L4Connection = Option<Either<L4Stream, Session>>;
 
 impl L4StreamManager {
     pub fn new(config: Arc<ClientConfig>) -> Self {
@@ -104,10 +107,33 @@ impl L4StreamManager {
                 self.remote_addr
             )))
     }
+    /// Connect to the server with the same exponential backoff policy as the connection pool,
+    /// but keep the whole retry loop inside this future. Unlike bb8's detached retries, dropping
+    /// this future immediately cancels both the in-flight connect and all later attempts.
+    pub async fn connect_with_retry(&self, max_backoff: Duration) -> Result<L4Connection, anyhow::Error> {
+        use bb8::ManageConnection as _;
+
+        let start = Instant::now();
+        let mut delay = Duration::ZERO;
+        loop {
+            match self.connect().await {
+                Ok(conn) => return Ok(conn),
+                Err(err) => {
+                    if start.elapsed() >= max_backoff {
+                        return Err(err);
+                    }
+
+                    delay = std::cmp::max(Duration::from_millis(200), delay);
+                    delay = std::cmp::min(max_backoff / 2, delay * 2);
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
 }
 
 impl ManageConnection for L4StreamManager {
-    type Connection = Option<Either<L4Stream, Session>>;
+    type Connection = L4Connection;
     type Error = anyhow::Error;
 
     #[instrument(level = "trace", name = "cnx_server", skip_all)]

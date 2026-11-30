@@ -257,10 +257,7 @@ pub async fn connect(
     dest_addr: &RemoteAddr,
 ) -> anyhow::Result<(WebsocketTransportRead, WebsocketTransportWrite, Parts)> {
     let client_cfg = &client.config;
-    let mut pooled_cnx = match client.cnx_pool.get().await {
-        Ok(cnx) => Ok(cnx),
-        Err(err) => Err(anyhow!("failed to get a connection to the server from the pool: {err:?}")),
-    }?;
+    let mut pooled_cnx = client.server_connection().await?;
 
     let mut req = Request::builder()
         .method("GET")

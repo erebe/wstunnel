@@ -40,7 +40,14 @@ pub enum Socks5ReadHalf {
     /// Before the tunnel is confirmed we don't yet own the read half; it arrives over the oneshot
     /// once the write half has replied success and split the socket. A closed/`None` receiver means
     /// the write half replied an error (or was dropped) => treat as EOF.
-    TcpPending(Option<oneshot::Receiver<OwnedReadHalf>>),
+    ///
+    /// `close_watch` is a duplicate of the client socket. Reading through it observes payload and
+    /// EOF even while the protocol object still owns the original socket; bytes returned here are
+    /// buffered by the caller and therefore are not lost.
+    TcpPending {
+        rx: Option<oneshot::Receiver<OwnedReadHalf>>,
+        close_watch: TcpStream,
+    },
     Udp(Socks5UdpStream),
 }
 
@@ -64,6 +71,7 @@ pub enum Socks5Stream {
     Tcp {
         proto: Socks5ServerProtocol<TcpStream, CommandRead>,
         reply_addr: SocketAddr,
+        close_watch: TcpStream,
     },
     Udp((Socks5UdpStream, Socks5UdpStreamWriter)),
 }
@@ -80,10 +88,17 @@ impl Socks5Stream {
 
     pub fn into_split(self) -> (Socks5ReadHalf, Socks5WriteHalf) {
         match self {
-            Self::Tcp { proto, reply_addr } => {
+            Self::Tcp {
+                proto,
+                reply_addr,
+                close_watch,
+            } => {
                 let (read_half_tx, rx) = oneshot::channel();
                 (
-                    Socks5ReadHalf::TcpPending(Some(rx)),
+                    Socks5ReadHalf::TcpPending {
+                        rx: Some(rx),
+                        close_watch,
+                    },
                     Socks5WriteHalf::TcpPending {
                         proto: Some(proto),
                         reply_addr,
@@ -147,6 +162,13 @@ impl Stream for Socks5Listener {
     }
 }
 
+fn duplicate_tcp_stream(stream: &TcpStream) -> std::io::Result<TcpStream> {
+    let socket = SockRef::from(stream).try_clone()?;
+    let stream = std::net::TcpStream::from(socket);
+    stream.set_nonblocking(true)?;
+    TcpStream::from_std(stream)
+}
+
 pub async fn run_server(
     bind: SocketAddr,
     timeout: Option<Duration>,
@@ -192,6 +214,14 @@ pub async fn run_server(
                                 None
                             }
                         };
+                    }
+                };
+
+                let close_watch = match duplicate_tcp_stream(&socket) {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        warn!("Cannot clone socks5 client socket to watch its close: {err}");
+                        continue;
                     }
                 };
 
@@ -279,7 +309,14 @@ pub async fn run_server(
                 // an error reply is sent if it failed.
                 let reply_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 0);
                 return Some((
-                    Ok((Socks5Stream::Tcp { proto, reply_addr }, (host, port))),
+                    Ok((
+                        Socks5Stream::Tcp {
+                            proto,
+                            reply_addr,
+                            close_watch,
+                        },
+                        (host, port),
+                    )),
                     (listener, udp_server, tasks, credentials),
                 ));
             }
@@ -304,16 +341,15 @@ impl AsyncRead for Socks5ReadHalf {
             match self.as_mut().get_mut() {
                 Self::Tcp(s) => return Pin::new(s).poll_read(cx, buf),
                 Self::Udp(s) => return Pin::new(s).poll_read(cx, buf),
-                Self::TcpPending(rx_opt) => {
+                Self::TcpPending {
+                    rx: rx_opt,
+                    close_watch,
+                } => {
                     let Some(rx) = rx_opt.as_mut() else {
                         // The write half already replied an error (or was dropped): stable EOF.
                         return Poll::Ready(Ok(()));
                     };
-                    // A compliant SOCKS5 client sends no payload until it receives our reply, which
-                    // is exactly when the read half is delivered over this channel, so parking here
-                    // cannot drop client bytes.
                     match Pin::new(rx).poll(cx) {
-                        Poll::Pending => return Poll::Pending,
                         Poll::Ready(Ok(read_half)) => {
                             *self.as_mut().get_mut() = Self::Tcp(read_half);
                             // Loop around to read from the now-available half.
@@ -322,6 +358,10 @@ impl AsyncRead for Socks5ReadHalf {
                             *rx_opt = None;
                             return Poll::Ready(Ok(()));
                         }
+                        // The real read half does not exist yet. Read through the duplicate socket:
+                        // payload is passed to the caller unmodified, and EOF is visible immediately
+                        // instead of only after the deferred SOCKS5 reply.
+                        Poll::Pending => return Pin::new(close_watch).poll_read(cx, buf),
                     }
                 }
             }
