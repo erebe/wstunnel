@@ -37,6 +37,7 @@ parking_lot = "0.12.5"
 pin-project = "1"
 notify = { version = "8.2.0", features = [] }
 httparse = { version = "1.10.1", features = [] }
+http-auth = "0.1.10"
 
 rustls-native-certs = { version = "0.8.5", features = [] }
 rustls-pemfile = { version = "2.2.0", features = [] }
