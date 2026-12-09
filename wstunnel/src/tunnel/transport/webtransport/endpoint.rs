@@ -6,8 +6,8 @@ use anyhow::Context;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
+use web_transport_quinn::crypto::QuicClientConfig;
 use web_transport_quinn::quinn;
-use web_transport_quinn::quinn::crypto::rustls::QuicClientConfig;
 
 /// Client-side QUIC endpoint used by the WebTransport transport.
 ///
@@ -81,6 +81,8 @@ impl WebTransportEndpoint {
 }
 
 fn mk_endpoint(socket: UdpSocket) -> anyhow::Result<quinn::Endpoint> {
-    quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))
+    let config = web_transport_quinn::crypto::endpoint_config()
+        .with_context(|| "cannot create the QUIC endpoint config for webtransport")?;
+    quinn::Endpoint::new(config, None, socket, Arc::new(quinn::TokioRuntime))
         .with_context(|| "cannot create the QUIC endpoint for webtransport")
 }

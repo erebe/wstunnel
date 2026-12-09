@@ -14,7 +14,10 @@ static JWT_KEY: LazyLock<(Header, EncodingKey)> = LazyLock::new(|| {
         .unwrap()
         .as_nanos()
         .to_ne_bytes();
-    (Header::new(Algorithm::HS256), EncodingKey::from_secret(&now))
+    (
+        Header::new(Algorithm::HS256),
+        EncodingKey::from_secret(&now).expect("the jwt secret is 16 bytes, never empty"),
+    )
 });
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

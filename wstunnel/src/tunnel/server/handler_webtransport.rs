@@ -22,8 +22,8 @@ use tokio::sync::oneshot;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tracing::{Instrument, Level, Span, debug, error, info, span, warn};
 use uuid::Uuid;
+use web_transport_quinn::crypto::QuicServerConfig;
 use web_transport_quinn::quinn;
-use web_transport_quinn::quinn::crypto::rustls::QuicServerConfig;
 
 /// Serve WebTransport (HTTP/3 over QUIC) on the same port as the TCP listener, over UDP.
 ///
@@ -87,7 +87,8 @@ fn mk_quic_server_config(
     let tls = QuicServerConfig::try_from(tls)
         .with_context(|| "Cannot use the TLS config for QUIC, TLS 1.3 with a supported cipher suite is required")?;
 
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
+    let mut config = web_transport_quinn::crypto::server_config(Arc::new(tls))
+        .with_context(|| "Cannot create the QUIC server config for webtransport")?;
     config.transport_config(Arc::new(mk_transport_config(server.config.websocket_ping_frequency)?));
 
     Ok(config)
@@ -101,7 +102,8 @@ fn mk_quic_endpoint(
         .with_context(|| format!("Failed to bind to udp socket on {}", server.config.bind))?;
 
     quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+        web_transport_quinn::crypto::endpoint_config()
+            .with_context(|| "Cannot create the QUIC endpoint config for webtransport")?,
         Some(mk_quic_server_config(server, tls_config)?),
         socket,
         Arc::new(quinn::TokioRuntime),
