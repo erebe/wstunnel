@@ -2,7 +2,7 @@
 
 ## What you need
 
-Building needs a Rust toolchain — the CI pins **1.95.0**, and the crates are on edition 2024.
+Building needs a Rust toolchain — the CI pins **1.100**, and the crates are on edition 2024.
 
 Beyond that, the checks need:
 
