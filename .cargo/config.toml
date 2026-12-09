@@ -1,6 +1,19 @@
 [build]
 rustflags = ["--cfg", "uuid_unstable"]
 
+# rind (through web-transport-quinn) uses its 32-bit arm assembly on every little-endian arm
+# target, but that assembly needs ARMv7 and fails to assemble for ARMv6, so these targets get its
+# portable Rust backend instead. A target's rustflags replace build.rustflags, so repeat them here.
+# Remove once rind picks its backend from the target's ARM version.
+[target.arm-unknown-linux-musleabihf]
+rustflags = ["--cfg", "uuid_unstable", "--cfg", "rind_portable"]
+[target.arm-unknown-linux-musleabi]
+rustflags = ["--cfg", "uuid_unstable", "--cfg", "rind_portable"]
+[target.arm-unknown-linux-gnueabihf]
+rustflags = ["--cfg", "uuid_unstable", "--cfg", "rind_portable"]
+[target.arm-unknown-linux-gnueabi]
+rustflags = ["--cfg", "uuid_unstable", "--cfg", "rind_portable"]
+
 #rustflags = ["-C", "linker=ld.lld", "-C", "relocation-model=static", "-C", "strip=symbols", "--cfg", "uuid_unstable"]
 
 #[build]
