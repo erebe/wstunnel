@@ -69,6 +69,7 @@ fn dns_resolver() -> DnsResolver {
     #[cfg(feature = "aws-lc-rs")]
     let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+    #[allow(deprecated)] // no post-quantum key exchange in ring, see ca_reloader
     let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
 
     DnsResolver::new_from_urls(&[], None, SoMark::new(None), true).expect("Cannot create DNS resolver")

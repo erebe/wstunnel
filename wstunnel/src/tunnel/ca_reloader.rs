@@ -38,6 +38,9 @@ impl SystemCaReloader {
     }
 
     /// Safely initializes the process-wide default CryptoProvider exactly once
+    // rustls deprecates its ring provider for lacking post-quantum key exchange, but ring is the
+    // provider of the builds aws-lc-rs cannot target, and there is no replacement for it.
+    #[allow(deprecated)]
     fn init_crypto_provider() {
         #[cfg(feature = "aws-lc-rs")]
         {
