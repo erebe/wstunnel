@@ -152,9 +152,10 @@ where
 {
     match Option::<T>::deserialize(deserializer)? {
         Some(config) => Ok(config),
-        None => T::deserialize(serde::de::value::MapDeserializer::<_, D::Error>::new(
-            std::iter::empty::<(&str, &str)>(),
-        )),
+        None => T::deserialize(serde::de::value::MapDeserializer::<_, D::Error>::new(std::iter::empty::<(
+            &str,
+            &str,
+        )>())),
     }
 }
 

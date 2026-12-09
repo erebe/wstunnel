@@ -80,7 +80,7 @@ collection_macros = "0.2.0"
 rstest = "0.29.1"
 serial_test = "4.0.1"
 derive_more = { version = "2.1.1", features = ["from"] }
-get_if_addrs = "0.5.3"
+if-addrs = "0.16.0"
 
 [features]
 default = ["aws-lc-rs"]
