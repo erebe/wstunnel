@@ -1,9 +1,7 @@
 use anyhow::{Context, anyhow};
-use std::fs::File;
 use tokio_rustls::rustls::client::{EchConfig, EchMode};
 
 use log::warn;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpStream;
@@ -13,6 +11,7 @@ use crate::tunnel::client::ClientConfig;
 use crate::tunnel::server::TlsServerConfig;
 use crate::tunnel::transport::TransportAddr;
 use tokio_rustls::rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use tokio_rustls::rustls::pki_types::pem::{self, PemObject};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::server::danger::ClientCertVerifier;
@@ -75,12 +74,9 @@ impl ServerCertVerifier for NullVerifier {
 pub fn load_certificates_from_pem(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     info!("Loading tls certificate from {:?}", path);
 
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-    let certs = rustls_pemfile::certs(&mut reader);
+    let certs = CertificateDer::pem_file_iter(path)?;
 
     Ok(certs
-        .into_iter()
         .filter_map(|cert| match cert {
             Ok(cert) => Some(cert),
             Err(err) => {
@@ -94,14 +90,11 @@ pub fn load_certificates_from_pem(path: &Path) -> anyhow::Result<Vec<Certificate
 pub fn load_private_key_from_file(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
     info!("Loading tls private key from {:?}", path);
 
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-
-    let Some(private_key) = rustls_pemfile::private_key(&mut reader)? else {
-        return Err(anyhow!("No private key found in {path:?}"));
-    };
-
-    Ok(private_key)
+    match PrivateKeyDer::from_pem_file(path) {
+        Ok(private_key) => Ok(private_key),
+        Err(pem::Error::NoItemsFound) => Err(anyhow!("No private key found in {path:?}")),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub fn tls_connector(
@@ -278,4 +271,56 @@ pub async fn connect(client_cfg: &ClientConfig, tcp_stream: TcpStream) -> anyhow
     let tls_stream = tls_connector.connect(sni, tcp_stream).await?;
 
     Ok(tls_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedded_certificate::TLS_CERTIFICATE;
+    use base64::Engine;
+    use std::path::PathBuf;
+
+    fn pem(label: &str, der: &[u8]) -> String {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+        let lines: Vec<&str> = b64.as_bytes().chunks(64).map(|c| std::str::from_utf8(c).unwrap()).collect();
+        format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", lines.join("\n"))
+    }
+
+    fn write_tmp(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("wstunnel-pem-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_load_pem_certificates_and_key() {
+        let (certs, key) = &*TLS_CERTIFICATE;
+        let cert_pem = pem("CERTIFICATE", certs[0].as_ref());
+        let key_pem = pem("PRIVATE KEY", key.secret_der());
+
+        // Certificates are all returned, a key in the same file is ignored, and a bad section is skipped
+        let path = write_tmp(
+            "certs.pem",
+            &format!("{cert_pem}{key_pem}{cert_pem}-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"),
+        );
+        let loaded = load_certificates_from_pem(&path).unwrap();
+        assert_eq!(loaded, vec![certs[0].clone(), certs[0].clone()]);
+        std::fs::remove_file(&path).unwrap();
+
+        // The key is found after a certificate in the same file
+        let path = write_tmp("key.pem", &format!("{cert_pem}{key_pem}"));
+        let loaded = load_private_key_from_file(&path).unwrap();
+        assert_eq!(loaded.secret_der(), key.secret_der());
+        std::fs::remove_file(&path).unwrap();
+
+        // A file without a key is reported as such
+        let path = write_tmp("nokey.pem", &cert_pem);
+        let err = load_private_key_from_file(&path).unwrap_err();
+        assert!(err.to_string().contains("No private key found"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+
+        // Missing files are errors
+        assert!(load_certificates_from_pem(Path::new("/nonexistent/wstunnel.pem")).is_err());
+        assert!(load_private_key_from_file(Path::new("/nonexistent/wstunnel.pem")).is_err());
+    }
 }
