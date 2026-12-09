@@ -30,8 +30,8 @@ pub enum MatchConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(derive_more::From))]
 pub enum AllowConfig {
-    ReverseTunnel(AllowReverseTunnelConfig),
-    Tunnel(AllowTunnelConfig),
+    ReverseTunnel(#[serde(deserialize_with = "deserialize_empty_as_default")] AllowReverseTunnelConfig),
+    Tunnel(#[serde(deserialize_with = "deserialize_empty_as_default")] AllowTunnelConfig),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,6 +141,21 @@ where
             }
         })
         .collect()
+}
+
+/// Accept a bare `!Tunnel` / `!ReverseTunnel` tag, without any field, as a config where every field
+/// takes its default value, like an empty mapping `!Tunnel {}` does.
+fn deserialize_empty_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    match Option::<T>::deserialize(deserializer)? {
+        Some(config) => Ok(config),
+        None => T::deserialize(serde::de::value::MapDeserializer::<_, D::Error>::new(
+            std::iter::empty::<(&str, &str)>(),
+        )),
+    }
 }
 
 fn deserialize_non_empty_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>

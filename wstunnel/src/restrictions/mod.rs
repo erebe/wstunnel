@@ -16,7 +16,7 @@ pub mod types;
 
 impl RestrictionsRules {
     pub fn from_config_file(config_path: &Path) -> anyhow::Result<Self> {
-        let restrictions: Self = serde_yaml::from_reader(BufReader::new(File::open(config_path)?))?;
+        let restrictions: Self = serde_saphyr::from_reader(BufReader::new(File::open(config_path)?))?;
         Ok(restrictions)
     }
 
@@ -96,6 +96,77 @@ mod tests {
     use super::*;
     use crate::restrictions::types::{AllowConfig, MatchConfig};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn test_parse_bundled_restrictions_examples() {
+        // The bundled file holds one example per YAML document, while a config file holds a single one
+        let file = include_str!("../../../restrictions.yaml");
+        let docs: Vec<&str> = file.split("\n---\n").collect();
+        assert_eq!(docs.len(), 7);
+        for doc in docs {
+            let rules: RestrictionsRules = serde_saphyr::from_str(doc).unwrap_or_else(|err| panic!("{err}\n{doc}"));
+            assert_eq!(rules.restrictions.len(), 1);
+        }
+    }
+
+    #[test]
+    fn test_parse_restrictions_bare_tags_take_defaults() {
+        let yaml = "restrictions:
+  - name: allow all
+    match:
+      - !Any
+    allow:
+      - !Tunnel
+      - !ReverseTunnel
+      - !Tunnel {}
+      - !Tunnel
+        port:
+          - 80
+          - 8080..8089
+";
+        let rules: RestrictionsRules = serde_saphyr::from_str(yaml).unwrap();
+        let allow = &rules.restrictions[0].allow;
+        assert_eq!(allow.len(), 4);
+        for config in &allow[..3] {
+            match config {
+                AllowConfig::Tunnel(t) => {
+                    assert!(t.protocol.is_empty() && t.port.is_empty());
+                    assert_eq!(t.host.as_str(), types::default_host().as_str());
+                    assert_eq!(t.cidr, types::default_cidr());
+                }
+                AllowConfig::ReverseTunnel(t) => {
+                    assert!(t.protocol.is_empty() && t.port.is_empty() && t.port_mapping.is_empty());
+                    assert_eq!(t.unix_path.as_str(), types::default_host().as_str());
+                    assert_eq!(t.cidr, types::default_cidr());
+                }
+            }
+        }
+        let AllowConfig::Tunnel(t) = &allow[3] else {
+            panic!("Expected Tunnel configuration")
+        };
+        assert_eq!(t.port, vec![80..=80, 8080..=8089]);
+    }
+
+    #[test]
+    fn test_parse_restrictions_rejects_empty_values() {
+        // An empty `host:` used to be read as the empty regex, which matches every host
+        let yaml = "restrictions:
+  - name: a
+    match:
+      - !Any
+    allow:
+      - !Tunnel
+        host:
+";
+        assert!(serde_saphyr::from_str::<RestrictionsRules>(yaml).is_err());
+
+        let yaml = "restrictions:
+  - name: a
+    match: []
+    allow: []
+";
+        assert!(serde_saphyr::from_str::<RestrictionsRules>(yaml).is_err());
+    }
 
     #[test]
     fn test_restriction_rule_with_host_restriction() -> anyhow::Result<()> {

@@ -24,7 +24,7 @@ arc-swap = { version = "1.9.5", features = [] }
 # For config file parsing
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf"] }
 serde_regex = "1.2.0"
-serde_yaml = { version = "0.9.34", features = [] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 ipnet = { version = "2.12.3", features = ["serde"] }
 
 hyper = { version = "1.13.1", features = ["client", "http1", "http2"] }
