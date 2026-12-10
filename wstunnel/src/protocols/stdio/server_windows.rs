@@ -13,9 +13,7 @@ use tokio_util::io::StreamReader;
 use tracing::info;
 
 pub async fn run_server() -> Result<((impl AsyncRead, tokio::io::DuplexStream), oneshot::Sender<()>), anyhow::Error> {
-    info!("Starting STDIO server. Press ctrl+c twice to exit");
-
-    crossterm::terminal::enable_raw_mode()?;
+    info!("Starting STDIO server");
 
     let stdin = io::stdin();
     let (send, recv) = tokio::sync::mpsc::unbounded_channel();
@@ -23,8 +21,7 @@ pub async fn run_server() -> Result<((impl AsyncRead, tokio::io::DuplexStream), 
     let abort_rx = Arc::new(Mutex::new(abort_rx));
     let abort_rx2 = abort_rx.clone();
     thread::spawn(move || {
-        let _restore_terminal = guard((), move |_| {
-            let _ = crossterm::terminal::disable_raw_mode();
+        let _on_exit = guard((), move |_| {
             abort_rx.lock().close();
         });
         let stdin = stdin;
@@ -33,8 +30,7 @@ pub async fn run_server() -> Result<((impl AsyncRead, tokio::io::DuplexStream), 
 
         loop {
             let n = stdin.read(&mut buf).unwrap_or(0);
-            if n == 0 || (n == 1 && buf[0] == 3) {
-                // ctrl+c send char 3
+            if n == 0 {
                 break;
             }
             if let Err(err) = send.send(Result::<_, io::Error>::Ok(BytesMut::from(&buf[..n]))) {
@@ -49,8 +45,7 @@ pub async fn run_server() -> Result<((impl AsyncRead, tokio::io::DuplexStream), 
     let rt = tokio::runtime::Handle::current();
     thread::spawn(move || {
         let task = async move {
-            let _restore_terminal = guard((), move |_| {
-                let _ = crossterm::terminal::disable_raw_mode();
+            let _on_exit = guard((), move |_| {
                 abort_rx2.lock().close();
             });
             let mut stdout = io::stdout().lock();
