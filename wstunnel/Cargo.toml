@@ -37,6 +37,7 @@ parking_lot = "0.13.0"
 pin-project = "1"
 notify = { version = "9.0.0", features = [] }
 httparse = { version = "1.10.1", features = [] }
+http-auth = "0.1.10"
 
 rustls-native-certs = { version = "0.8.5", features = [] }
 # WebTransport (HTTP/3 over QUIC) transport. Takes our own rustls config, so the
