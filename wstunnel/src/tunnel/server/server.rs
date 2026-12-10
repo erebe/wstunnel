@@ -353,8 +353,6 @@ impl<E: crate::TokioExecutorRef> Server<E> {
     }
 
     pub async fn serve(self, restrictions: RestrictionsRules) -> anyhow::Result<()> {
-        info!("Starting wstunnel server listening on {}", self.config.bind);
-
         // setup upgrade request handler
         let mk_websocket_upgrade_fn = |server: Server<_>,
                                        restrictions: Arc<ArcSwap<RestrictionsRules>>,
@@ -445,6 +443,8 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         let listener = TcpListener::bind(&self.config.bind)
             .await
             .with_context(|| format!("Failed to bind to socket on {}", self.config.bind))?;
+        // Differs from `config.bind` for port 0.
+        info!("Starting wstunnel server listening on {}", listener.local_addr()?);
 
         // WebTransport needs its own UDP socket, so it runs as a sibling of the TCP accept loop
         // below. One server process then answers websocket, http2 and webtransport clients.
