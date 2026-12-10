@@ -14,6 +14,12 @@ wstunnel = { path = "../wstunnel", default-features = false, features = ["clap"]
 
 tikv-jemallocator = { version = "0.8", optional = true }
 
+[dev-dependencies]
+portable-pty = "0.9.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
+
 [features]
 default = ["aws-lc-rs"]
 jemalloc = ["dep:tikv-jemallocator"]
