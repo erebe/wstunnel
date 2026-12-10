@@ -19,7 +19,6 @@ use crate::tunnel::server::utils::{
 use crate::tunnel::tls_reloader::TlsReloader;
 use crate::tunnel::upstream_connectors::{TcpUpstreamConnector, UdpUpstreamConnector, UpstreamConnector};
 use crate::tunnel::{LocalProtocol, RemoteAddr, try_to_sock_addr};
-use ahash::AHasher;
 use anyhow::{Context, anyhow};
 use arc_swap::ArcSwap;
 use futures_util::FutureExt;
@@ -33,8 +32,7 @@ use parking_lot::Mutex;
 use socket2::SockRef;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
-use std::hash::{Hash, Hasher};
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
@@ -44,7 +42,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tracing::{Instrument, Level, Span, error, info, span, warn};
-use url::{Host, Url};
+use url::Url;
 
 #[derive(Debug)]
 pub struct TlsServerConfig {
@@ -309,6 +307,10 @@ impl<E: crate::TokioExecutorRef> Server<E> {
             #[cfg(unix)]
             LocalProtocol::ReverseUnix { ref path } => {
                 use crate::tunnel::downstream_listeners::UnixDownstreamListener;
+                use ahash::AHasher;
+                use std::hash::{Hash, Hasher};
+                use std::net::Ipv6Addr;
+                use url::Host;
                 static SERVERS: LazyLock<ReverseTunnelServer<UnixDownstreamListener>> =
                     LazyLock::new(ReverseTunnelServer::new);
 
@@ -351,8 +353,6 @@ impl<E: crate::TokioExecutorRef> Server<E> {
     }
 
     pub async fn serve(self, restrictions: RestrictionsRules) -> anyhow::Result<()> {
-        info!("Starting wstunnel server listening on {}", self.config.bind);
-
         // setup upgrade request handler
         let mk_websocket_upgrade_fn = |server: Server<_>,
                                        restrictions: Arc<ArcSwap<RestrictionsRules>>,
@@ -443,6 +443,8 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         let listener = TcpListener::bind(&self.config.bind)
             .await
             .with_context(|| format!("Failed to bind to socket on {}", self.config.bind))?;
+        // Differs from `config.bind` for port 0.
+        info!("Starting wstunnel server listening on {}", listener.local_addr()?);
 
         // WebTransport needs its own UDP socket, so it runs as a sibling of the TCP accept loop
         // below. One server process then answers websocket, http2 and webtransport clients.
