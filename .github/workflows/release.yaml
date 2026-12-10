@@ -20,8 +20,19 @@ jobs:
   # Runs alongside the build matrix, so a formatting or test failure is reported without
   # waiting on the cross-compilation of every platform.
   check:
-    name: Check - format, lint & tests
-    runs-on: ubuntu-24.04
+    name: Check - format, lint & tests - ${{ matrix.platform-label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform-label: Linux x86_64
+            os: ubuntu-24.04
+            lint-features: --all-features
+          # jemalloc does not build with MSVC; the images test_proxy_connection pulls are Linux-only.
+          - platform-label: Windows x86_64
+            os: windows-2022
+            test-filter: -E "not test(test_proxy_connection)"
     steps:
       - name: Checkout Git repo
         uses: actions/checkout@v4
@@ -47,17 +58,17 @@ jobs:
         run: taplo fmt --check
 
       - name: Lint
-        run: cargo clippy --all --all-features --locked -- -D warnings
+        run: cargo clippy --all ${{ matrix.lint-features }} --locked -- -D warnings
 
       # Not --all-features: it turns on both `aws-lc-rs` and `ring`, which forward the two
       # mutually exclusive crypto providers of jsonwebtoken, and the tests then panic at runtime.
       # Each provider gets its own run instead, as they are compiled in, never side by side.
       - name: Test with aws-lc-rs
-        run: cargo nextest run --locked
+        run: cargo nextest run --locked ${{ matrix.test-filter }}
 
       # What the armv7, armv6, freebsd and windows-x86 builds ship with.
       - name: Test with ring
-        run: cargo nextest run --locked --no-default-features --features ring
+        run: cargo nextest run --locked --no-default-features --features ring ${{ matrix.test-filter }}
 
   build:
     name: Build - ${{ matrix.platform.name }}
