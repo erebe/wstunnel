@@ -9,8 +9,9 @@ use either::Either;
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::Request;
 use hyper::body::{Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE};
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderValue};
 use hyper::http::response::Parts;
+use hyper::http::uri::Authority;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use log::{debug, error, warn};
 use std::future::Future;
@@ -120,6 +121,21 @@ impl TransportWrite for Http2TransportWrite {
     }
 }
 
+fn host_header_authority(host: &HeaderValue, scheme: &TransportScheme, port: u16) -> String {
+    let host = host.to_str().unwrap_or("");
+    if host
+        .parse::<Authority>()
+        .is_ok_and(|authority| authority.port().is_some())
+    {
+        return host.to_owned();
+    }
+
+    match (scheme, port) {
+        (TransportScheme::Http, 80) | (TransportScheme::Https, 443) => host.to_owned(),
+        (_, port) => format!("{host}:{port}"),
+    }
+}
+
 pub async fn connect(
     request_id: Uuid,
     client: &Client<impl crate::TokioExecutorRef>,
@@ -138,16 +154,9 @@ pub async fn connect(
             .as_ref()
             .map_or((None, None), |headers_file_path| {
                 let (host, headers) = headers_from_file(headers_file_path);
-                let host = if let Some((_, v)) = host {
-                    match (client.config.remote_addr.scheme(), client.config.remote_addr.port()) {
-                        (TransportScheme::Http, 80) | (TransportScheme::Https, 443) => {
-                            Some(v.to_str().unwrap_or("").to_string())
-                        }
-                        (_, port) => Some(format!("{}:{}", v.to_str().unwrap_or(""), port)),
-                    }
-                } else {
-                    None
-                };
+                let host = host.map(|(_, v)| {
+                    host_header_authority(&v, client.config.remote_addr.scheme(), client.config.remote_addr.port())
+                });
 
                 (Some(headers), host)
             });
@@ -240,4 +249,23 @@ pub async fn connect(
         Http2TransportWrite::new(tx),
         parts,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::Uri;
+    use test_case::test_case;
+
+    #[test_case("example.test:443", 8080, "example.test:443")]
+    #[test_case("[::1]:443", 8080, "[::1]:443")]
+    #[test_case("example.test", 8080, "example.test:8080")]
+    #[test_case("[::1]", 8080, "[::1]:8080")]
+    #[test_case("example.test", 80, "example.test")]
+    fn test_host_header_authority(host: &'static str, port: u16, expected: &str) {
+        let host = HeaderValue::from_static(host);
+        let authority = host_header_authority(&host, &TransportScheme::Http, port);
+        let uri: Uri = format!("http://{authority}/v1/events").parse().unwrap();
+        assert_eq!(uri.authority().unwrap().as_str(), expected);
+    }
 }
