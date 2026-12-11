@@ -6,6 +6,7 @@ use pin_project::{pin_project, pinned_drop};
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{Error, ErrorKind};
+use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::{io, task};
 use tokio::task::JoinSet;
@@ -110,6 +111,7 @@ pub struct UdpStream {
     #[pin]
     watchdog_deadline: Option<Interval>,
     data_read_before_deadline: bool,
+    has_read: bool,
     has_been_notified: bool,
     #[pin]
     pending_notification: Option<Notified<'static>>,
@@ -120,6 +122,10 @@ pub struct UdpStream {
 #[pinned_drop]
 impl PinnedDrop for UdpStream {
     fn drop(self: Pin<&mut Self>) {
+        if !self.has_read {
+            discard_unread_datagram(&self.recv_socket, self.peer);
+        }
+
         if let Some(keys_to_delete) = self.keys_to_delete.upgrade() {
             keys_to_delete.write().push(self.peer);
         }
@@ -130,6 +136,18 @@ impl PinnedDrop for UdpStream {
         project.pending_notification.as_mut().set(None);
         project.io.has_read_data.notify_one();
     }
+}
+
+// A stream dropped before its first read leaves the datagram that created it queued. The server would
+// peek it again as a new connection and retry at once, so a refused tunnel loops without pause.
+fn discard_unread_datagram(socket: &UdpSocket, peer: SocketAddr) {
+    let socket = SockRef::from(socket);
+    if socket.peek_sender().ok().and_then(|addr| addr.as_socket()) != Some(peer) {
+        return;
+    }
+
+    let mut buf = [MaybeUninit::<u8>::uninit(); 1];
+    let _ = socket.recv_from(&mut buf);
 }
 
 impl UdpStream {
@@ -153,6 +171,7 @@ impl UdpStream {
             watchdog_deadline: watchdog_deadline
                 .map(|timeout| tokio::time::interval_at(tokio::time::Instant::now() + timeout, timeout)),
             data_read_before_deadline: false,
+            has_read: false,
             has_been_notified: false,
             pending_notification: None,
             io: io.clone(),
@@ -205,6 +224,7 @@ impl AsyncRead for UdpStream {
         let peer = ready!(project.recv_socket.poll_recv_from(cx, obuf))?;
         debug_assert_eq!(peer, *project.peer);
         *project.data_read_before_deadline = true;
+        *project.has_read = true;
 
         // re-arm notification
         let notified: Notified<'static> = unsafe { std::mem::transmute(project.io.has_data_to_read.notified()) };
@@ -622,6 +642,97 @@ mod tests {
         let ret = stream.read(&mut buf).await;
         assert!(matches!(ret, Ok(5)));
         assert_eq!(&buf[..6], b"fffff\0");
+    }
+
+    #[tokio::test]
+    async fn test_udp_unread_stream_drop_discards_its_datagram() {
+        let server_addr: SocketAddr = "[::1]:1238".parse().unwrap();
+        let server = run_server(server_addr, None, |_| Ok(()), |l| Ok(l.clone()))
+            .await
+            .unwrap();
+        pin_mut!(server);
+
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        assert!(client.send_to(b"hello".as_ref(), server_addr).await.is_ok());
+
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        assert!(matches!(fut, Ok(Some(Ok(_)))));
+        drop(fut);
+
+        // A tunnel refused before reading must not turn the same datagram into a new connection
+        let fut = timeout(Duration::from_millis(200), server.next()).await;
+        assert!(matches!(fut, Err(Elapsed { .. })));
+
+        assert!(client.send_to(b"again".as_ref(), server_addr).await.is_ok());
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        let stream = fut.unwrap().unwrap().unwrap();
+        pin_mut!(stream);
+
+        let mut buf = [0u8; 25];
+        let ret = timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+        assert!(matches!(ret, Ok(Ok(5))));
+        assert_eq!(&buf[..5], b"again");
+    }
+
+    #[tokio::test]
+    async fn test_udp_unread_stream_drop_keeps_other_peers_datagram() {
+        let server_addr: SocketAddr = "[::1]:1239".parse().unwrap();
+        let server = run_server(server_addr, None, |_| Ok(()), |l| Ok(l.clone()))
+            .await
+            .unwrap();
+        pin_mut!(server);
+
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        let client2 = UdpSocket::bind("[::1]:0").await.unwrap();
+        assert!(client.send_to(b"aaaaa".as_ref(), server_addr).await.is_ok());
+        assert!(client2.send_to(b"bbbbb".as_ref(), server_addr).await.is_ok());
+
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        let stream = fut.unwrap().unwrap().unwrap();
+        assert_eq!(stream.peer, client.local_addr().unwrap());
+        drop(stream);
+
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        let stream2 = fut.unwrap().unwrap().unwrap();
+        assert_eq!(stream2.peer, client2.local_addr().unwrap());
+        pin_mut!(stream2);
+
+        let mut buf = [0u8; 25];
+        let ret = timeout(Duration::from_millis(100), stream2.read(&mut buf)).await;
+        assert!(matches!(ret, Ok(Ok(5))));
+        assert_eq!(&buf[..5], b"bbbbb");
+
+        let fut = timeout(Duration::from_millis(200), server.next()).await;
+        assert!(matches!(fut, Err(Elapsed { .. })));
+    }
+
+    #[tokio::test]
+    async fn test_udp_read_stream_drop_keeps_next_datagram() {
+        let server_addr: SocketAddr = "[::1]:1240".parse().unwrap();
+        let server = run_server(server_addr, None, |_| Ok(()), |l| Ok(l.clone()))
+            .await
+            .unwrap();
+        pin_mut!(server);
+
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        assert!(client.send_to(b"hello".as_ref(), server_addr).await.is_ok());
+
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        let stream = fut.unwrap().unwrap().unwrap();
+        let mut stream = Box::pin(stream);
+        let mut buf = [0u8; 25];
+        let ret = timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+        assert!(matches!(ret, Ok(Ok(5))));
+        drop(stream);
+
+        assert!(client.send_to(b"again".as_ref(), server_addr).await.is_ok());
+        let fut = timeout(Duration::from_millis(100), server.next()).await;
+        let stream = fut.unwrap().unwrap().unwrap();
+        pin_mut!(stream);
+
+        let ret = timeout(Duration::from_millis(100), stream.read(&mut buf)).await;
+        assert!(matches!(ret, Ok(Ok(5))));
+        assert_eq!(&buf[..5], b"again");
     }
 
     #[tokio::test]
