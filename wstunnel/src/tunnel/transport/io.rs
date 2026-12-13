@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use tracing::log::debug;
 use tracing::{error, info, warn};
 
-pub(super) static MAX_PACKET_LENGTH: usize = 64 * 1024;
+pub(crate) static MAX_PACKET_LENGTH: usize = 64 * 1024;
 
 pub trait TransportWrite: Send + 'static {
     fn buf_mut(&mut self) -> &mut BytesMut;

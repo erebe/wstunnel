@@ -6,7 +6,9 @@ use crate::restrictions::types;
 use crate::restrictions::types::{AllowConfig, MatchConfig, RestrictionConfig, RestrictionsRules};
 use crate::somark::SoMark;
 use crate::tunnel::client::{Client, ClientConfig, TlsClientConfig};
-use crate::tunnel::downstream_listeners::{Socks5DownstreamListener, TcpDownstreamListener, UdpDownstreamListener};
+use crate::tunnel::downstream_listeners::{
+    HttpProxyDownstreamListener, Socks5DownstreamListener, TcpDownstreamListener, UdpDownstreamListener,
+};
 use crate::tunnel::server::{Server, ServerConfig, TlsServerConfig};
 use crate::tunnel::transport::{TransportAddr, TransportScheme};
 use crate::tunnel::upstream_connectors::TcpUpstreamConnector;
@@ -840,4 +842,220 @@ async fn test_tls_rejected_certificate_is_logged_on_client(
             .any(|line| line.contains("TLS handshake") && line.contains("UnknownIssuer")),
         "the certificate rejection should be logged on the client, captured logs:\n{logs}"
     );
+}
+
+/// Helper: build a WS client with custom retry backoff and min-idle settings.
+async fn client_ws_with_backoff(
+    server_port: u16,
+    connection_min_idle: u32,
+    connection_retry_max_backoff: Duration,
+    dns_resolver: DnsResolver,
+) -> Client {
+    let client_config = ClientConfig {
+        remote_addr: TransportAddr::new(TransportScheme::Ws, Host::Ipv4(Ipv4Addr::LOCALHOST), server_port, None)
+            .unwrap(),
+        socket_so_mark: SoMark::new(None),
+        http_upgrade_path_prefix: "wstunnel".to_string(),
+        http_upgrade_credentials: None,
+        http_headers: HashMap::new(),
+        http_headers_file: None,
+        http_header_host: HeaderValue::from_str(&format!("127.0.0.1:{server_port}")).unwrap(),
+        timeout_connect: Duration::from_secs(10),
+        websocket_ping_frequency: Some(Duration::from_secs(10)),
+        websocket_mask_frame: false,
+        dns_resolver,
+        http_proxy: None,
+        webtransport: None,
+    };
+
+    Client::new(
+        client_config,
+        connection_min_idle,
+        connection_retry_max_backoff,
+        Duration::from_secs(1),
+        DefaultTokioExecutor::default(),
+    )
+    .await
+    .unwrap()
+}
+
+/// Regression test for https://github.com/erebe/wstunnel/issues/569
+///
+/// When the upstream server is unreachable and a local HTTP CONNECT proxy client writes
+/// initial bytes (e.g. a TLS ClientHello) and then closes its socket, wstunnel must cancel
+/// the pending upstream connect and close the local socket promptly instead of holding it
+/// in CLOSE-WAIT for the full `connection_retry_max_backoff`.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_http_proxy_closes_local_socket_when_peer_closes_during_upstream_retry(dns_resolver: DnsResolver) {
+    let (proxy_listen, proxy_host) = free_addr();
+    // Unbound port: dialing the upstream server fails and the pool keeps retrying.
+    let unreachable_server_port = free_port();
+
+    let client_ws =
+        client_ws_with_backoff(unreachable_server_port, 0, Duration::from_secs(30), dns_resolver.clone()).await;
+    let proxy = HttpProxyDownstreamListener::new(proxy_listen, None, None, false)
+        .await
+        .unwrap();
+    let tunnel_h = tokio::spawn(async move {
+        let _ = client_ws.run_tunnel(proxy).await;
+    });
+    defer! { tunnel_h.abort(); };
+
+    let mut local_client = protocols::tcp::connect(
+        &proxy_host,
+        proxy_listen.port(),
+        SoMark::new(None),
+        Duration::from_secs(5),
+        &dns_resolver,
+    )
+    .await
+    .unwrap();
+
+    // Perform HTTP CONNECT handshake and wait for the 200 response.
+    local_client
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    while !resp.ends_with(b"\r\n\r\n") {
+        resp.push(local_client.read_u8().await.unwrap());
+    }
+    assert!(
+        resp.starts_with(b"HTTP/1.1 200"),
+        "expected HTTP 200 from proxy, got: {:?}",
+        String::from_utf8_lossy(&resp)
+    );
+
+    // Write payload (mimicking a TLS ClientHello left in Recv-Q) and then close our write half
+    // (sending FIN) as a timed-out client does.
+    let client_hello = vec![0x16u8; 1570];
+    local_client.write_all(&client_hello).await.unwrap();
+    local_client.shutdown().await.unwrap();
+
+    // wstunnel must detect the peer's FIN and close its end promptly, well before the 30s backoff.
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), local_client.read(&mut buf))
+        .await
+        .expect("local socket stayed open (CLOSE-WAIT) instead of closing when local peer closed");
+    assert_eq!(read_res.unwrap(), 0, "expected EOF from wstunnel closing local socket");
+}
+
+/// Regression test for https://github.com/erebe/wstunnel/issues/569
+///
+/// Same prompt-cancellation guarantee for plain TCP `--local-to-remote` when the local peer
+/// disconnects before sending any bytes while upstream is unreachable.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_tcp_tunnel_closes_local_socket_when_peer_closes_during_upstream_retry(dns_resolver: DnsResolver) {
+    let (tunnel_listen, tunnel_host) = free_addr();
+    let (endpoint_listen, endpoint_host) = free_addr();
+    let unreachable_server_port = free_port();
+
+    let client_ws =
+        client_ws_with_backoff(unreachable_server_port, 0, Duration::from_secs(30), dns_resolver.clone()).await;
+    let listener = TcpDownstreamListener::new(tunnel_listen, (endpoint_host, endpoint_listen.port()), false)
+        .await
+        .unwrap();
+    let tunnel_h = tokio::spawn(async move {
+        let _ = client_ws.run_tunnel(listener).await;
+    });
+    defer! { tunnel_h.abort(); };
+
+    let mut local_client = protocols::tcp::connect(
+        &tunnel_host,
+        tunnel_listen.port(),
+        SoMark::new(None),
+        Duration::from_secs(5),
+        &dns_resolver,
+    )
+    .await
+    .unwrap();
+    local_client.shutdown().await.unwrap();
+
+    let mut buf = [0u8; 16];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), local_client.read(&mut buf))
+        .await
+        .expect("local TCP socket stayed open (CLOSE-WAIT) instead of closing when local peer closed");
+    assert_eq!(read_res.unwrap(), 0, "expected EOF from wstunnel closing local socket");
+}
+
+/// Ensures that bytes written by a local TCP client while wstunnel is still establishing the
+/// upstream tunnel are preserved and delivered intact once the upstream becomes available.
+#[rstest]
+#[timeout(Duration::from_secs(15))]
+#[tokio::test]
+#[serial]
+async fn test_tcp_tunnel_preserves_early_client_bytes_written_before_upstream_connects(
+    server_no_tls: Server,
+    no_restrictions: RestrictionsRules,
+    dns_resolver: DnsResolver,
+) {
+    let (tunnel_listen, tunnel_host) = free_addr();
+    let (endpoint_listen, endpoint_host) = free_addr();
+    let server_port = server_no_tls.config.bind.port();
+    let server_h = tokio::spawn(server_no_tls.serve(no_restrictions));
+    defer! { server_h.abort(); };
+
+    // A tiny TCP forwarder that pauses briefly before connecting to the real wstunnel server,
+    // guaranteeing the local client's initial bytes arrive while `connect_to_server` is pending.
+    let delayed_proxy = TcpListener::bind(free_addr().0).await.unwrap();
+    let delayed_proxy_port = delayed_proxy.local_addr().unwrap().port();
+    let forwarder_h = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = delayed_proxy.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Ok(mut outbound) = TcpStream::connect((Ipv4Addr::LOCALHOST, server_port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+    defer! { forwarder_h.abort(); };
+
+    let client_ws = client_ws_with_backoff(delayed_proxy_port, 0, Duration::from_secs(5), dns_resolver.clone()).await;
+    let listener = TcpDownstreamListener::new(tunnel_listen, (endpoint_host, endpoint_listen.port()), false)
+        .await
+        .unwrap();
+    let tunnel_h = tokio::spawn(async move {
+        let _ = client_ws.run_tunnel(listener).await;
+    });
+    defer! { tunnel_h.abort(); };
+
+    let mut tcp_listener = protocols::tcp::run_server(endpoint_listen, false).await.unwrap();
+    let mut local_client = protocols::tcp::connect(
+        &tunnel_host,
+        tunnel_listen.port(),
+        SoMark::new(None),
+        Duration::from_secs(5),
+        &dns_resolver,
+    )
+    .await
+    .unwrap();
+
+    let early_payload: Vec<u8> = (0..1570).map(|i| (i % 251) as u8).collect();
+    local_client.write_all(&early_payload).await.unwrap();
+
+    let mut endpoint = tcp_listener.next().await.unwrap().unwrap();
+    let mut received = vec![0u8; early_payload.len()];
+    endpoint.read_exact(&mut received).await.unwrap();
+    assert_eq!(
+        received, early_payload,
+        "early bytes written before upstream connected must arrive intact"
+    );
+
+    // Verify subsequent bidirectional traffic still flows after the prefetched buffer drains.
+    local_client.write_all(b"after-connect").await.unwrap();
+    let mut tail = [0u8; 13];
+    endpoint.read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"after-connect");
+
+    endpoint.write_all(b"reply-ok").await.unwrap();
+    let mut reply = [0u8; 8];
+    local_client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"reply-ok");
 }
