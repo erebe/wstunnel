@@ -49,15 +49,35 @@ pub trait DownstreamWrite: AsyncWrite + Send + 'static {
         let _ = result;
         async { Ok(()) }
     }
+
+    /// Whether EOF (or a read error) on the local read half while establishing the upstream
+    /// tunnel should cancel the pending connect attempt and close the local socket immediately.
+    ///
+    /// Connection-oriented byte streams whose read half is immediately readable (TCP, HTTP proxy,
+    /// TProxy TCP, Unix domain sockets) opt in so a local client that times out and closes its
+    /// socket is not left in `CLOSE-WAIT` for the entire upstream retry backoff. Datagram streams
+    /// (UDP) and one-shot pipes (stdio) keep the default `false` so datagram boundaries are never
+    /// coalesced and short-lived stdin inputs are not aborted on EOF.
+    fn cancel_connect_on_local_eof(&self) -> bool {
+        false
+    }
 }
 
 // Forward local protocols without a post-connect handshake: nothing to acknowledge.
 // A blanket `impl<T: AsyncWrite>` is impossible here because it would overlap the SOCKS5 impl, so the
 // concrete writer types are enumerated explicitly (tcp/tproxy/http_proxy share `OwnedWriteHalf`,
 // udp/tproxy-udp share `UdpStreamWriter`).
-impl DownstreamWrite for tokio::net::tcp::OwnedWriteHalf {}
+impl DownstreamWrite for tokio::net::tcp::OwnedWriteHalf {
+    fn cancel_connect_on_local_eof(&self) -> bool {
+        true
+    }
+}
 #[cfg(unix)]
-impl DownstreamWrite for tokio::net::unix::OwnedWriteHalf {}
+impl DownstreamWrite for tokio::net::unix::OwnedWriteHalf {
+    fn cancel_connect_on_local_eof(&self) -> bool {
+        true
+    }
+}
 impl DownstreamWrite for crate::protocols::udp::UdpStreamWriter {}
 
 pub trait DownstreamListener: Stream<Item = anyhow::Result<((Self::Reader, Self::Writer), RemoteAddr)>> {
