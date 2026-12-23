@@ -99,12 +99,11 @@ mod tests {
 
     #[test]
     fn test_parse_bundled_restrictions_examples() {
-        // The bundled file holds one example per YAML document, while a config file holds a single one
+        // The bundled file contains one example per YAML document.
         let file = include_str!("../../../restrictions.yaml");
-        let docs: Vec<&str> = file.split("\n---\n").collect();
+        let docs = serde_saphyr::from_multiple::<RestrictionsRules>(file).unwrap();
         assert_eq!(docs.len(), 7);
-        for doc in docs {
-            let rules: RestrictionsRules = serde_saphyr::from_str(doc).unwrap_or_else(|err| panic!("{err}\n{doc}"));
+        for rules in docs {
             assert_eq!(rules.restrictions.len(), 1);
         }
     }
