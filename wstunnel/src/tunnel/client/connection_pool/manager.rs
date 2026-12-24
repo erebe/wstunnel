@@ -164,13 +164,13 @@ impl ManageConnection for L4StreamManager {
     }
 
     async fn is_valid(&self, conn: &mut Self::Connection) -> Result<(), Self::Error> {
-        match conn
-            .as_ref()
-            .and_then(|c| c.as_ref().right())
-            .and_then(Session::close_reason)
-        {
-            Some(err) => Err(anyhow!("pooled webtransport session is closed: {err}")),
-            None => Ok(()),
+        match conn {
+            Some(Either::Left(stream)) => stream.check_idle().context("pooled connection is unusable"),
+            Some(Either::Right(session)) => match session.close_reason() {
+                Some(err) => Err(anyhow!("pooled webtransport session is closed: {err}")),
+                None => Ok(()),
+            },
+            None => Err(anyhow!("empty connection pool slot")),
         }
     }
 
