@@ -74,22 +74,24 @@ pub enum Commands {
     Server(Box<ServerCreationRequest>),
 }
 
-// Until the shared parser handles these inputs (erebe/wstunnel#564), guard only
-// the new flag against invalid string slicing and overflowing unit conversions.
-fn parse_handshake_timeout(value: &str) -> io::Result<Duration> {
-    let exceeds = |suffix: char, max: u64| {
-        value
-            .strip_suffix(suffix)
-            .and_then(|digits| digits.parse::<u64>().ok())
-            .is_some_and(|n| n > max)
+fn parse_handshake_timeout(value: &str) -> Result<Duration, &'static str> {
+    let (digits, scale) = if let Some(hours) = value.strip_suffix('h') {
+        (hours, 3600)
+    } else if let Some(minutes) = value.strip_suffix('m') {
+        (minutes, 60)
+    } else {
+        (value.strip_suffix('s').unwrap_or(value), 1)
     };
-    if value.is_empty() || !value.is_ascii() || exceeds('m', u64::MAX / 60) || exceeds('h', u64::MAX / 3600) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid WebSocket handshake timeout",
-        ));
+    let seconds = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .ok_or("expected a whole number of seconds, minutes (m), or hours (h)")?;
+    let timeout = Duration::from_secs(seconds);
+    if std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err("WebSocket handshake timeout is too large");
     }
-    wstunnel::config::parse_duration_sec(value)
+    Ok(timeout)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -199,5 +201,21 @@ fn forward_handshake_timeout_cli() {
     assert_eq!(parse(&[]).unwrap(), wstunnel::config::DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT);
     assert_eq!(parse(&[flag, "0"]).unwrap(), Duration::ZERO);
     assert_eq!(parse(&[flag, "1m"]).unwrap(), Duration::from_secs(60));
-    assert!(parse(&[flag, "invalid"]).is_err());
+    assert_eq!(parse(&[flag, "12"]).unwrap(), Duration::from_secs(12));
+    assert_eq!(parse(&[flag, "5s"]).unwrap(), Duration::from_secs(5));
+    assert_eq!(parse(&[flag, "2h"]).unwrap(), Duration::from_secs(7200));
+    for bad in [
+        "",
+        "invalid",
+        "30秒",
+        "1ms",
+        "1.5s",
+        "h",
+        "18446744073709551616", // overflows u64
+        "307445734561825861m",  // overflows when converted to seconds
+        "5124095576030432h",
+        "18446744073709551615s", // fits in seconds but overflows the deadline
+    ] {
+        assert!(parse(&[flag, bad]).is_err(), "accepted {bad:?}");
+    }
 }

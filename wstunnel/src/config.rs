@@ -9,9 +9,6 @@ use url::{Host, Url};
 pub const DEFAULT_CLIENT_UPGRADE_PATH_PREFIX: &str = "v1";
 pub const DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[cfg(feature = "clap")]
-pub use parsers::parse_duration_sec;
-
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct ClientCreationRequest {

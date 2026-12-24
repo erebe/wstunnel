@@ -854,6 +854,37 @@ async fn test_forward_websocket_handshake_deadline(dns_resolver: DnsResolver) {
 }
 
 #[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+async fn test_forward_websocket_handshake_deadline_overflow(dns_resolver: DnsResolver) {
+    let server = TcpListener::bind(free_addr().0).await.unwrap();
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver).await;
+    let (mut peer, _) = server.accept().await.unwrap();
+    let target = RemoteAddr {
+        protocol: LocalProtocol::Tcp { proxy_protocol: false },
+        host: Host::Ipv4(Ipv4Addr::LOCALHOST),
+        port: 80,
+    };
+    // Rust callers can set the duration directly, bypassing CLI validation.
+    client.websocket_handshake_timeout = Duration::MAX;
+    let handshake = crate::tunnel::transport::websocket::connect(uuid::Uuid::now_v7(), &client, &target);
+    let err = tokio::time::timeout(Duration::from_secs(1), handshake)
+        .await
+        .expect("overflow disabled the deadline")
+        .err()
+        .expect("an unrepresentable deadline must fail");
+    assert_eq!(
+        err.downcast::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        peer.read(&mut [0]).await.unwrap(),
+        0,
+        "sent an Upgrade before checking the deadline"
+    );
+}
+
+#[rstest]
 #[case::waiting(false)]
 #[case::disconnected(true)]
 #[timeout(Duration::from_secs(5))]
@@ -898,6 +929,25 @@ async fn test_forward_websocket_handshake_timeout(dns_resolver: DnsResolver, #[c
     assert_eq!(n, 0);
     if !disconnect {
         assert_eq!(reply.await.unwrap(), 0x01, "expected SOCKS5 GeneralFailure");
+    }
+
+    // The pool may have opened idle replacements while we awaited EOF or the
+    // SOCKS reply. Observe all of them so a quiet socket cannot hide a retry.
+    let mut reads = JoinSet::<std::io::Result<usize>>::new();
+    let quiet = tokio::time::sleep(deadline);
+    pin!(quiet);
+    loop {
+        tokio::select! {
+            biased;
+            Some(read) = reads.join_next(), if !reads.is_empty() => {
+                assert_eq!(read.unwrap().unwrap(), 0, "unexpected second WebSocket Upgrade");
+            }
+            accepted = server.accept() => {
+                let (mut socket, _) = accepted.unwrap();
+                reads.spawn(async move { socket.read(&mut [0]).await });
+            }
+            _ = &mut quiet => break,
+        }
     }
 }
 

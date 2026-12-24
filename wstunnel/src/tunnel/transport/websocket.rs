@@ -328,9 +328,13 @@ pub async fn connect(
     let (ws, response) = if dest_addr.protocol.is_reverse_tunnel() || timeout.is_zero() {
         handshake.await
     } else {
+        // A relative Tokio timeout can silently become unbounded on overflow.
+        let deadline = tokio::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "WebSocket handshake timeout is too large"))?;
         // Dropping the pending HTTP/1 request closes its connection. Do not retry the
         // upgrade: the server may already have connected to the destination.
-        tokio::time::timeout(timeout, handshake).await.map_err(|_| {
+        tokio::time::timeout_at(deadline, handshake).await.map_err(|_| {
             io::Error::new(
                 ErrorKind::TimedOut,
                 format!(
