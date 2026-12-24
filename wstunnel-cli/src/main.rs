@@ -66,12 +66,30 @@ pub enum Commands {
             long,
             value_name = "DURATION(s|m|h)",
             default_value = "30s",
-            value_parser = wstunnel::config::parse_duration_sec,
+            value_parser = parse_handshake_timeout,
             verbatim_doc_comment
         )]
         websocket_handshake_timeout: Duration,
     },
     Server(Box<ServerCreationRequest>),
+}
+
+// Until the shared parser handles these inputs (erebe/wstunnel#564), guard only
+// the new flag against invalid string slicing and overflowing unit conversions.
+fn parse_handshake_timeout(value: &str) -> io::Result<Duration> {
+    let exceeds = |suffix: char, max: u64| {
+        value
+            .strip_suffix(suffix)
+            .and_then(|digits| digits.parse::<u64>().ok())
+            .is_some_and(|n| n > max)
+    };
+    if value.is_empty() || !value.is_ascii() || exceeds('m', u64::MAX / 60) || exceeds('h', u64::MAX / 3600) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid WebSocket handshake timeout",
+        ));
+    }
+    wstunnel::config::parse_duration_sec(value)
 }
 
 fn main() -> anyhow::Result<()> {
