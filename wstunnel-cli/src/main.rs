@@ -1,6 +1,7 @@
 use clap::Parser;
 use std::io;
 use std::str::FromStr;
+use std::time::Duration;
 use tracing::warn;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::Directive;
@@ -8,7 +9,7 @@ use wstunnel::LocalProtocol;
 use wstunnel::config::{ClientCreationRequest, ServerCreationRequest};
 use wstunnel::executor::DefaultTokioExecutor;
 use wstunnel::tunnel::ca_reloader::SystemCaReloader;
-use wstunnel::{run_client, run_server};
+use wstunnel::{run_client_with_websocket_handshake_timeout, run_server};
 
 #[cfg(feature = "jemalloc")]
 use tikv_jemallocator::Jemalloc;
@@ -55,7 +56,21 @@ pub struct Wstunnel {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Commands {
-    Client(Box<ClientCreationRequest>),
+    Client {
+        #[command(flatten)]
+        args: Box<ClientCreationRequest>,
+
+        /// Time allowed for a forward WS/WSS handshake after obtaining a connection from the pool.
+        /// Set to zero to disable. Reverse tunnels have their own timeout.
+        #[arg(
+            long,
+            value_name = "DURATION(s|m|h)",
+            default_value = "30s",
+            value_parser = wstunnel::config::parse_duration_sec,
+            verbatim_doc_comment
+        )]
+        websocket_handshake_timeout: Duration,
+    },
     Server(Box<ServerCreationRequest>),
 }
 
@@ -72,7 +87,7 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(env_filter);
 
     // stdio tunnel capture stdio, so need to log into stderr
-    if let Commands::Client(args) = &args.commands {
+    if let Commands::Client { args, .. } = &args.commands {
         if args
             .local_to_remote
             .iter()
@@ -109,12 +124,19 @@ fn main() -> anyhow::Result<()> {
 
         let run = async {
             match args.commands {
-                Commands::Client(args) => {
-                    run_client(*args, DefaultTokioExecutor::default())
-                        .await
-                        .unwrap_or_else(|err| {
-                            panic!("Cannot start wstunnel client: {err:?}");
-                        });
+                Commands::Client {
+                    args,
+                    websocket_handshake_timeout,
+                } => {
+                    run_client_with_websocket_handshake_timeout(
+                        *args,
+                        DefaultTokioExecutor::default(),
+                        websocket_handshake_timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("Cannot start wstunnel client: {err:?}");
+                    });
                 }
                 Commands::Server(args) => {
                     run_server(*args, DefaultTokioExecutor::default())
@@ -130,4 +152,34 @@ fn main() -> anyhow::Result<()> {
 
         Ok(())
     })
+}
+
+#[test]
+fn forward_handshake_timeout_cli() {
+    use clap::{CommandFactory, FromArgMatches};
+
+    // Parse only the test arguments, regardless of NO_COLOR, HTTP_PROXY or other ambient settings.
+    let without_env = |arg: clap::Arg| arg.env(None::<&'static str>);
+    let command = Wstunnel::command()
+        .mut_args(without_env)
+        .mut_subcommand("client", |cmd| cmd.mut_args(without_env));
+    let parse = |options: &[&str]| {
+        let args = ["wstunnel", "client"]
+            .into_iter()
+            .chain(options.iter().copied())
+            .chain(["ws://127.0.0.1:8080"]);
+        let Commands::Client {
+            websocket_handshake_timeout,
+            ..
+        } = Wstunnel::from_arg_matches(&command.clone().try_get_matches_from(args)?)?.commands
+        else {
+            unreachable!()
+        };
+        Ok::<_, clap::Error>(websocket_handshake_timeout)
+    };
+    let flag = "--websocket-handshake-timeout";
+    assert_eq!(parse(&[]).unwrap(), wstunnel::config::DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT);
+    assert_eq!(parse(&[flag, "0"]).unwrap(), Duration::ZERO);
+    assert_eq!(parse(&[flag, "1m"]).unwrap(), Duration::from_secs(60));
+    assert!(parse(&[flag, "invalid"]).is_err());
 }

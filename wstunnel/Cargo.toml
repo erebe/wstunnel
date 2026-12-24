@@ -74,6 +74,7 @@ tokio-util = { version = "0.7.20", features = ["io"] }
 tokio-fd = "0.3.0"
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 testcontainers = "0.28.0"
 test-case = "3.4.1"
 collection_macros = "0.2.0"

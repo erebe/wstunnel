@@ -320,9 +320,27 @@ pub async fn connect(
         .and_then(Either::left)
         .ok_or_else(|| anyhow!("the connection pool did not return a TCP stream"))?;
 
-    let (ws, response) = fastwebsockets::handshake::client(&TokioExecutor::new(), req, transport)
-        .await
-        .with_context(|| format!("failed to do websocket handshake with the server {:?}", client_cfg.remote_addr))?;
+    // Checkout and TLS have their own deadlines. Reverse requests may wait for an incoming
+    // connection and are bounded by run_reverse_tunnel instead.
+    let executor = TokioExecutor::new();
+    let handshake = fastwebsockets::handshake::client(&executor, req, transport);
+    let timeout = client.websocket_handshake_timeout;
+    let (ws, response) = if dest_addr.protocol.is_reverse_tunnel() || timeout.is_zero() {
+        handshake.await
+    } else {
+        // Dropping the pending HTTP/1 request closes its connection. Do not retry the
+        // upgrade: the server may already have connected to the destination.
+        tokio::time::timeout(timeout, handshake).await.map_err(|_| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "WebSocket handshake with {:?} timed out after {timeout:?}",
+                    client_cfg.remote_addr
+                ),
+            )
+        })?
+    }
+    .with_context(|| format!("failed to do websocket handshake with the server {:?}", client_cfg.remote_addr))?;
 
     let (ws_rx, ws_tx) = mk_websocket_tunnel(ws, Role::Client, client_cfg.websocket_mask_frame)?;
     Ok((ws_rx, ws_tx, response.into_parts().0))
