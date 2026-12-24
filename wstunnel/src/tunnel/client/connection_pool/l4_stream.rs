@@ -1,9 +1,10 @@
 use bytes::{Buf, Bytes};
+use futures_util::FutureExt;
 use std::cmp;
-use std::io::{Error, IoSlice};
+use std::io::{Error, ErrorKind, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
@@ -46,6 +47,23 @@ impl L4Stream {
             read,
             write: self.write,
         }
+    }
+
+    /// Probe the transport once, before writing the request. A TLS close_notify
+    /// can signal EOF even when the underlying TCP socket is still open.
+    pub(super) fn check_idle(&mut self) -> std::io::Result<()> {
+        if !self.read.read_buf_mut().is_empty() {
+            return Ok(());
+        }
+
+        let mut byte = [0];
+        match self.read.read(&mut byte).now_or_never().transpose()? {
+            Some(0) => return Err(Error::new(ErrorKind::UnexpectedEof, "pooled connection closed by peer")),
+            // Preserve early application data for the transport handshake.
+            Some(_) => *self.read.read_buf_mut() = Bytes::copy_from_slice(&byte),
+            None => {} // A quiet stream must not delay checkout.
+        }
+        Ok(())
     }
 
     pub fn into_split(self) -> (L4ReadHalf, L4WriteHalf) {

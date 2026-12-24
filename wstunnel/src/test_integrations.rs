@@ -170,8 +170,8 @@ async fn client_webtransport(server_port: u16, dns_resolver: DnsResolver) -> Cli
 }
 
 /// Not a fixture, as the port to dial is only known once the server fixture has picked one.
-async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
-    let client_config = ClientConfig {
+fn ws_client_config(server_port: u16, dns_resolver: DnsResolver) -> ClientConfig {
+    ClientConfig {
         remote_addr: TransportAddr::new(TransportScheme::Ws, Host::Ipv4(Ipv4Addr::LOCALHOST), server_port, None)
             .unwrap(),
         socket_so_mark: SoMark::new(None),
@@ -186,10 +186,12 @@ async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
         dns_resolver,
         http_proxy: None,
         webtransport: None,
-    };
+    }
+}
 
+async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
     Client::new(
-        client_config,
+        ws_client_config(server_port, dns_resolver),
         1,
         Duration::from_secs(1),
         Duration::from_secs(1),
@@ -197,6 +199,130 @@ async fn client_ws(server_port: u16, dns_resolver: DnsResolver) -> Client {
     )
     .await
     .unwrap()
+}
+
+mod pool_checkout {
+    use super::*;
+    use crate::tunnel::client::connection_pool::{L4Stream, L4StreamManager};
+    use bb8::ManageConnection;
+    use bytes::Bytes;
+    use either::Either;
+
+    async fn pair(dns_resolver: DnsResolver) -> (L4StreamManager, TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manager = L4StreamManager::new(Arc::new(ws_client_config(addr.port(), dns_resolver)));
+        let (client, (server, _)) = tokio::try_join!(TcpStream::connect(addr), listener.accept()).unwrap();
+        (manager, client, server)
+    }
+
+    #[rstest]
+    #[case::fin(false)]
+    #[case::reset(true)]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
+    async fn rejects_closed_tcp(#[case] reset: bool, dns_resolver: DnsResolver) {
+        let (manager, client, mut server) = pair(dns_resolver).await;
+        if reset {
+            server.set_zero_linger().unwrap();
+            drop(server);
+        } else {
+            server.shutdown().await.unwrap();
+        }
+        // Readiness can be spurious. Let the validator itself observe EOF or the reset
+        // without consuming the socket error in a separate read.
+        let mut slot = Some(Either::Left(L4Stream::from_tcp(client, Bytes::new())));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.is_valid(&mut slot).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("checkout kept accepting a closed TCP stream");
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
+    async fn checkout_skips_closed_slot_and_uses_standby_once(dns_resolver: DnsResolver) {
+        // Use the client's real FIFO pool, with no background preconnects. Seed both
+        // slots in a known order and make the FIN visible without consuming it.
+        let client = Client::new(
+            ws_client_config(free_port(), dns_resolver.clone()),
+            0,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            DefaultTokioExecutor::default(),
+        )
+        .await
+        .unwrap();
+        let (_, stale, mut closed) = pair(dns_resolver.clone()).await;
+        let (_, standby, mut healthy) = pair(dns_resolver).await;
+        closed.shutdown().await.unwrap();
+        assert_eq!(stale.peek(&mut [0]).await.unwrap(), 0);
+        for socket in [stale, standby] {
+            let slot = Some(Either::Left(L4Stream::from_tcp(socket, Bytes::new())));
+            assert!(client.cnx_pool.add(slot).is_ok());
+        }
+        assert_eq!(client.cnx_pool.state().idle_connections, 2);
+
+        let mut slot = client.cnx_pool.get().await.unwrap();
+        let mut stream = slot.take().unwrap().left().unwrap();
+        assert_eq!(client.cnx_pool.state().statistics.connections_closed_invalid, 1);
+        assert_eq!(client.cnx_pool.state().idle_connections, 0);
+        stream.write_all(b"first request").await.unwrap();
+        stream.shutdown().await.unwrap();
+
+        let mut data = Vec::new();
+        assert_eq!(closed.read_to_end(&mut data).await.unwrap(), 0);
+        healthy.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"first request");
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
+    async fn preserves_early_data(dns_resolver: DnsResolver) {
+        let (manager, client, mut server) = pair(dns_resolver).await;
+        server.write_all(b"early").await.unwrap();
+        assert_eq!(client.peek(&mut [0]).await.unwrap(), 1);
+        let mut slot = Some(Either::Left(L4Stream::from_tcp(client, Bytes::new())));
+        manager.is_valid(&mut slot).await.unwrap();
+        manager.is_valid(&mut slot).await.unwrap();
+        let mut data = [0; 5];
+        slot.unwrap().left().unwrap().read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"early");
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
+    async fn rejects_tls_close_notify(server_webtransport: Server, dns_resolver: DnsResolver) {
+        let (manager, client, server) = pair(dns_resolver).await;
+        let acceptor = protocols::tls::tls_acceptor(server_webtransport.config.tls.as_ref().unwrap(), None).unwrap();
+        let connector = protocols::tls::tls_connector(false, vec![], true, None, None, None).unwrap();
+        let (mut client, mut server) =
+            tokio::try_join!(connector.connect(manager.tls_server_name(), client), acceptor.accept(server)).unwrap();
+
+        // Drain any session tickets before waiting for the alert. Keep TCP open.
+        server.write_all(b"x").await.unwrap();
+        server.flush().await.unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'x');
+        server.get_mut().1.send_close_notify();
+        server.flush().await.unwrap();
+        assert!(client.get_ref().0.peek(&mut [0]).await.unwrap() > 0);
+        let mut slot = Some(Either::Left(L4Stream::from_client_tls(client, Bytes::new())));
+        assert!(manager.is_valid(&mut slot).await.is_err());
+    }
+
+    #[rstest]
+    #[timeout(Duration::from_secs(5))]
+    #[tokio::test]
+    async fn accepts_quiet_stream(dns_resolver: DnsResolver) {
+        let (manager, client, _server) = pair(dns_resolver).await;
+        let mut slot = Some(Either::Left(L4Stream::from_tcp(client, Bytes::new())));
+        manager.is_valid(&mut slot).await.unwrap();
+    }
 }
 
 #[fixture]
