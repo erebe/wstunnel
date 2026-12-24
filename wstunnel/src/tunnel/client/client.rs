@@ -25,6 +25,8 @@ use uuid::Uuid;
 pub struct Client<E: TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<ClientConfig>,
     pub cnx_pool: bb8::Pool<L4StreamManager>,
+    /// Time allowed for a forward WebSocket upgrade after checkout. Zero disables the deadline.
+    pub websocket_handshake_timeout: Duration,
     reverse_tunnel_connection_retry_max_backoff: Duration,
     _tls_reloader: Arc<TlsReloader>,
     pub(crate) executor: E,
@@ -54,6 +56,7 @@ impl<E: TokioExecutorRef> Client<E> {
         Ok(Self {
             config,
             cnx_pool,
+            websocket_handshake_timeout: crate::config::DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT,
             reverse_tunnel_connection_retry_max_backoff,
             _tls_reloader: Arc::new(tls_reloader),
             executor,
