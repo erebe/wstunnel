@@ -4,22 +4,82 @@ use crate::tunnel::client::ClientConfig;
 use crate::tunnel::client::connection_pool::L4StreamManager;
 use crate::tunnel::downstream_listeners::{DownstreamListener, DownstreamRead, DownstreamWrite};
 use crate::tunnel::tls_reloader::TlsReloader;
-use crate::tunnel::transport::io::{TransportReader, TransportWriter};
+use crate::tunnel::transport::io::{MAX_PACKET_LENGTH, TransportReader, TransportWriter};
 use crate::tunnel::transport::{TransportScheme, jwt_token_to_tunnel};
 use crate::tunnel::upstream_connectors::UpstreamConnector;
 use crate::tunnel::{LocalProtocol, RemoteAddr};
 use anyhow::Context;
+use bytes::{Buf, BytesMut};
 use futures_util::pin_mut;
 use hyper::header::COOKIE;
 use log::debug;
 use std::cmp::min;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 use tracing::{Instrument, Level, Span, error, event, span};
 use url::Host;
 use uuid::Uuid;
+
+/// Async reader that replays any bytes prefetched while monitoring the local
+/// socket for early disconnect, then transparently delegates to `inner` and
+/// releases the temporary buffer.
+struct PrefetchedRead<R> {
+    prefetched: BytesMut,
+    inner: R,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for PrefetchedRead<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.prefetched.is_empty() {
+            let to_copy = self.prefetched.len().min(buf.remaining());
+            buf.put_slice(&self.prefetched[..to_copy]);
+            self.prefetched.advance(to_copy);
+            if self.prefetched.is_empty() {
+                self.prefetched = BytesMut::new();
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+/// Monitor a local connection-oriented stream for EOF or read error while the
+/// upstream tunnel is still being established.
+///
+/// Protocols such as HTTP CONNECT proxy acknowledge the local client before
+/// the upstream tunnel is open, so the client may already have written initial
+/// bytes (for example, a TLS ClientHello) into the kernel receive buffer before
+/// timing out and closing its socket with FIN. Draining up to
+/// `MAX_PACKET_LENGTH` bytes into `prefetched` empties the receive queue so the
+/// subsequent read immediately observes `Ok(0)` on FIN instead of remaining
+/// stuck behind unread bytes; if the upstream connects first, the buffered
+/// bytes are replayed in order via [`PrefetchedRead`]. Once `prefetched`
+/// reaches `MAX_PACKET_LENGTH`, stop reading to preserve backpressure and let
+/// the upstream connect future drive completion.
+async fn wait_local_eof<R: AsyncRead + Unpin>(local_rx: &mut R, prefetched: &mut BytesMut) {
+    let cap = MAX_PACKET_LENGTH;
+    loop {
+        if prefetched.len() >= cap {
+            std::future::pending::<()>().await;
+        }
+        let remaining = (cap - prefetched.len()) as u64;
+        let mut limited = local_rx.take(remaining);
+        match limited.read_buf(prefetched).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Client<E: TokioExecutorRef = DefaultTokioExecutor> {
@@ -70,40 +130,61 @@ impl<E: TokioExecutorRef> Client<E> {
         R: DownstreamRead,
         W: DownstreamWrite,
     {
+        let (local_rx, mut local_tx) = duplex_stream;
+        let watch_local_eof = local_tx.cancel_connect_on_local_eof();
+        let mut local_rx = Box::pin(local_rx);
+        let mut prefetched = BytesMut::new();
+
         // Connect to server with the correct protocol. Capture the result instead of `?`-ing it: on
         // failure we must still acknowledge the local handshake (e.g. send a SOCKS5 error reply)
         // before bubbling the error up.
-        let connect_result = match self.config.remote_addr.scheme() {
-            TransportScheme::Ws | TransportScheme::Wss => {
-                tunnel::transport::websocket::connect(request_id, self, remote_cfg)
+        let connect_fut = async {
+            match self.config.remote_addr.scheme() {
+                TransportScheme::Ws | TransportScheme::Wss => {
+                    tunnel::transport::websocket::connect(request_id, self, remote_cfg)
+                        .await
+                        .map(|(r, w, response)| {
+                            (TransportReader::Websocket(r), TransportWriter::Websocket(w), response)
+                        })
+                }
+                TransportScheme::Http | TransportScheme::Https => {
+                    tunnel::transport::http2::connect(request_id, self, remote_cfg)
+                        .await
+                        .map(|(r, w, response)| (TransportReader::Http2(r), TransportWriter::Http2(w), response))
+                }
+                TransportScheme::Wts => tunnel::transport::webtransport::connect(request_id, self, remote_cfg)
                     .await
-                    .map(|(r, w, response)| (TransportReader::Websocket(r), TransportWriter::Websocket(w), response))
+                    .map(|(r, w, response)| {
+                        if matches!(remote_cfg.protocol, LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. }) {
+                            (
+                                TransportReader::WebTransportUdp(Box::new(r.into_udp_stream())),
+                                TransportWriter::WebTransportUdp(Box::new(w.into_udp_stream())),
+                                response,
+                            )
+                        } else {
+                            (
+                                TransportReader::WebTransport(Box::new(r)),
+                                TransportWriter::WebTransport(Box::new(w)),
+                                response,
+                            )
+                        }
+                    }),
             }
-            TransportScheme::Http | TransportScheme::Https => {
-                tunnel::transport::http2::connect(request_id, self, remote_cfg)
-                    .await
-                    .map(|(r, w, response)| (TransportReader::Http2(r), TransportWriter::Http2(w), response))
-            }
-            TransportScheme::Wts => tunnel::transport::webtransport::connect(request_id, self, remote_cfg)
-                .await
-                .map(|(r, w, response)| {
-                    if matches!(remote_cfg.protocol, LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. }) {
-                        (
-                            TransportReader::WebTransportUdp(Box::new(r.into_udp_stream())),
-                            TransportWriter::WebTransportUdp(Box::new(w.into_udp_stream())),
-                            response,
-                        )
-                    } else {
-                        (
-                            TransportReader::WebTransport(Box::new(r)),
-                            TransportWriter::WebTransport(Box::new(w)),
-                            response,
-                        )
-                    }
-                }),
         };
 
-        let (local_rx, mut local_tx) = duplex_stream;
+        let connect_result = if watch_local_eof {
+            tokio::select! {
+                biased;
+
+                res = connect_fut => res,
+                _ = wait_local_eof(&mut local_rx, &mut prefetched) => {
+                    debug!("Local peer closed connection while waiting for upstream tunnel");
+                    return Ok(());
+                }
+            }
+        } else {
+            connect_fut.await
+        };
 
         // Acknowledge the tunnel outcome to the local client (no-op for protocols without a
         // handshake). A successful transport connect means the server accepted the request and
@@ -125,6 +206,10 @@ impl<E: TokioExecutorRef> Client<E> {
         let (close_tx, close_rx) = oneshot::channel::<()>();
 
         // Forward local tx to websocket tx
+        let local_rx = PrefetchedRead {
+            prefetched,
+            inner: local_rx,
+        };
         let ping_frequency = self.config.websocket_ping_frequency;
         self.executor.spawn(
             super::super::transport::io::propagate_local_to_remote(local_rx, ws_tx, close_tx, ping_frequency)
