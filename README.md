@@ -236,6 +236,12 @@ Options:
           Pass authorization header with basic auth credentials during the upgrade request.
           If you need more customization, you can use the http_headers option.
 
+      --websocket-handshake-timeout <DURATION(s|m|h)>
+          Time allowed for a forward WS/WSS handshake after obtaining a connection from the pool.
+          Set to zero to disable. Reverse tunnels have their own timeout.
+
+          [default: 30s]
+
       --websocket-ping-frequency <DURATION(s|m|h)>
           Frequency at which the client will send websocket pings to the server.
           Set to zero to disable.
@@ -469,6 +475,12 @@ This command will create a socks5 server listening on port 8888 of the loopback 
 dynamically.
 `connection-min-idle 10` is going an optimization to create a pool of 10 connection connected to the server, to speed-up
 the establishement of new tunnels.
+
+For forward WS/WSS tunnels the client waits up to 30 seconds for the WebSocket handshake after it
+gets a connection from the pool. If the server stays silent, the client closes that connection and
+reports failure to the local SOCKS5 client. Add `--websocket-handshake-timeout 1m` to the client
+command above to allow a minute, or use `0` to wait without a deadline. This setting does not limit
+the lifetime of an established tunnel.
 
 With firefox you can setup a proxy using this tunnel, by setting in networking preferences 127.0.0.1:8888 and selecting
 socks5 proxy.

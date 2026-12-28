@@ -41,7 +41,17 @@ use tracing::{error, info};
 use url::Url;
 
 pub async fn run_client(args: ClientCreationRequest, executor: impl TokioExecutor) -> anyhow::Result<()> {
-    let tunnels = create_client_tunnels(args, executor.ref_clone()).await?;
+    run_client_with_websocket_handshake_timeout(args, executor, config::DEFAULT_WEBSOCKET_HANDSHAKE_TIMEOUT).await
+}
+
+/// Run a client with a custom deadline for forward WS/WSS upgrades after pool checkout.
+/// A zero duration disables the deadline. Reverse tunnels keep their own timeout.
+pub async fn run_client_with_websocket_handshake_timeout(
+    args: ClientCreationRequest,
+    executor: impl TokioExecutor,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let tunnels = create_client_tunnels(args, executor.ref_clone(), timeout).await?;
 
     // Start all tunnels
     let (tx, rx) = oneshot::channel();
@@ -237,10 +247,12 @@ pub async fn create_client(
 async fn create_client_tunnels(
     mut args: ClientCreationRequest,
     executor: impl TokioExecutorRef,
+    websocket_handshake_timeout: Duration,
 ) -> anyhow::Result<Vec<BoxFuture<'static, ()>>> {
     let remote_to_local = std::mem::take(&mut args.remote_to_local);
     let local_to_remote = std::mem::take(&mut args.local_to_remote);
-    let client = create_client(args, executor).await?;
+    let mut client = create_client(args, executor).await?;
+    client.websocket_handshake_timeout = websocket_handshake_timeout;
 
     // Keep track of all spawned tunnels
     let mut tunnels: Vec<BoxFuture<()>> = Vec::with_capacity(remote_to_local.len() + local_to_remote.len());
