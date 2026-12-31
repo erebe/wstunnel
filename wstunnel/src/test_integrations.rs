@@ -8,10 +8,12 @@ use crate::somark::SoMark;
 use crate::tunnel::client::{Client, ClientConfig, TlsClientConfig};
 use crate::tunnel::downstream_listeners::{Socks5DownstreamListener, TcpDownstreamListener, UdpDownstreamListener};
 use crate::tunnel::server::{Server, ServerConfig, TlsServerConfig};
-use crate::tunnel::transport::{TransportAddr, TransportScheme};
+use crate::tunnel::transport::websocket::REVERSE_PROTOCOL;
+use crate::tunnel::transport::{TransportAddr, TransportScheme, tunnel_to_jwt_token};
 use crate::tunnel::upstream_connectors::TcpUpstreamConnector;
 use crate::tunnel::{LocalProtocol, RemoteAddr};
 use bytes::BytesMut;
+use fastwebsockets::{Frame, OpCode, Payload, Role, WebSocket};
 use futures_util::{Stream, StreamExt};
 use hyper::http::HeaderValue;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -276,17 +278,27 @@ async fn test_tcp_tunnel(server_no_tls: Server, no_restrictions: RestrictionsRul
     assert_eq!(&buf[..6], b"world!");
 }
 
+async fn assert_session_alive(sender: &mut TcpStream, receiver: &mut TcpStream) {
+    sender.write_all(b"still alive").await.unwrap();
+    let mut buf = [0; 11];
+    receiver.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"still alive");
+}
+
 #[rstest]
 #[case(TransportScheme::Ws)]
-#[timeout(Duration::from_secs(15))]
+#[timeout(Duration::from_secs(20))]
 #[tokio::test]
 #[serial]
 async fn test_reverse_tunnel_timeout_recovers(
-    server_no_tls: Server,
+    mut server_no_tls: Server,
     no_restrictions: RestrictionsRules,
     dns_resolver: DnsResolver,
     #[case] scheme: TransportScheme,
 ) {
+    let config = Arc::get_mut(&mut server_no_tls.config).unwrap();
+    config.remote_server_idle_timeout = Duration::from_secs(2);
+    config.websocket_ping_frequency = Some(Duration::from_millis(500));
     let server_addr = server_no_tls.config.bind;
     let server_h = tokio::spawn(server_no_tls.serve(no_restrictions));
     defer! { server_h.abort(); };
@@ -303,15 +315,36 @@ async fn test_reverse_tunnel_timeout_recovers(
             let events = events_tx.clone();
             connections.spawn(async move {
                 let mut buf = [0; 4096];
-                let len = downstream.read(&mut buf).await.unwrap();
-                if len == 0 {
-                    return; // Ignore unused connections from the client's pool.
+                let mut len = 0;
+                while !buf[..len].ends_with(b"\r\n\r\n") {
+                    let n = downstream.read(&mut buf[len..]).await.unwrap();
+                    if n == 0 {
+                        return; // Ignore unused connections from the client's pool.
+                    }
+                    len += n;
                 }
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
                 let mut upstream = TcpStream::connect(server_addr).await.unwrap();
-                upstream.write_all(&buf[..len]).await.unwrap();
+                let request = std::str::from_utf8(&buf[..len]).unwrap();
+                assert!(request.contains("v1, wstunnel-reverse-tcp-v1, authorization.bearer."));
+                if attempt == 1 {
+                    // Simulate a legacy offer and verify the client can still use the v1 response.
+                    let legacy = request.replace("wstunnel-reverse-tcp-v1, ", "");
+                    upstream.write_all(legacy.as_bytes()).await.unwrap();
+                } else {
+                    upstream.write_all(request.as_bytes()).await.unwrap();
+                }
                 events.send((attempt, "opened")).unwrap();
-                if attempt == 2 {
+                if attempt == 4 {
+                    // Complete the handshake, then silently discard all frames in both directions.
+                    let mut response = Vec::new();
+                    while !response.ends_with(b"\r\n\r\n") {
+                        response.push(upstream.read_u8().await.unwrap());
+                    }
+                    assert!(response.starts_with(b"HTTP/1.1 101"));
+                    downstream.write_all(&response).await.unwrap();
+                    tokio::io::copy(&mut downstream, &mut tokio::io::sink()).await.unwrap();
+                } else if attempt == 2 {
                     // Silently stall the next pending request while keeping TCP open.
                     // Established sessions and later attempts still pass through normally.
                     while let Ok(len) = downstream.read(&mut buf).await {
@@ -334,6 +367,7 @@ async fn test_reverse_tunnel_timeout_recovers(
     let mut config = (*client.config).clone();
     drop(client);
     config.remote_addr = TransportAddr::new(scheme, Host::Ipv4(Ipv4Addr::LOCALHOST), proxy_port, None).unwrap();
+    config.websocket_ping_frequency = Some(Duration::from_millis(500));
     // Avoid unused pooled connections so every connection belongs to one attempt.
     let client = Client::new(
         config,
@@ -380,36 +414,183 @@ async fn test_reverse_tunnel_timeout_recovers(
     // Expiry must close the old TCP connection, not just abandon the handshake future.
     assert_eq!(events_rx.recv().await, Some((2, "closed")));
     assert_eq!(events_rx.recv().await, Some((3, "opened")));
-    // Also expire a healthy idle request, to exercise cleanup of the server's waiter.
-    assert_eq!(events_rx.recv().await, Some((3, "closed")));
-    assert_eq!(events_rx.recv().await, Some((4, "opened")));
+    // A healthy waiter must outlive both the server idle timeout and the 5s test handshake
+    // timeout, without opening another WebSocket or dialing the local endpoint before READY.
+    tokio::select! {
+        event = events_rx.recv() => panic!("Unexpected tunnel event while idle: {event:?}"),
+        result = endpoint.accept() => panic!("Premature local connection: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_secs(6)) => {}
+    }
 
-    first.write_all(b"still alive").await.unwrap();
-    let mut buf = [0; 11];
-    first_endpoint.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"still alive");
-    first_endpoint.write_all(b"still alive").await.unwrap();
-    first.read_exact(&mut buf).await.unwrap();
-    assert_eq!(&buf, b"still alive");
+    assert_session_alive(&mut first, &mut first_endpoint).await;
+    assert_session_alive(&mut first_endpoint, &mut first).await;
 
     // An expired waiter must not consume the new application connection.
     let mut second = TcpStream::connect(reverse_addr).await.unwrap();
     let (mut second_endpoint, _) = endpoint.accept().await.unwrap();
     second.write_all(b"new session").await.unwrap();
+    let mut buf = [0; 11];
     second_endpoint.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"new session");
+    assert_eq!(events_rx.recv().await, Some((4, "opened")));
+    // No Pong after a successful upgrade must cause a fresh waiter without killing active sessions.
+    assert_eq!(events_rx.recv().await, Some((4, "closed")));
+    assert_eq!(events_rx.recv().await, Some((5, "opened")));
+    assert_session_alive(&mut first, &mut first_endpoint).await;
+}
+
+async fn reverse_request(server: SocketAddr, reverse: SocketAddr, legacy: bool) -> TcpStream {
+    let remote = RemoteAddr {
+        protocol: LocalProtocol::ReverseTcp,
+        host: Host::Ipv4(Ipv4Addr::LOCALHOST),
+        port: reverse.port(),
+    };
+    let jwt = tunnel_to_jwt_token(uuid::Uuid::nil(), &remote);
+    let protocols = if legacy {
+        "v1".to_string()
+    } else {
+        format!("v1, {REVERSE_PROTOCOL}")
+    };
+    let request = format!(
+        "GET /wstunnel/events HTTP/1.1\r\nHost: {server}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: {protocols}, authorization.bearer.{jwt}\r\n\r\n",
+        fastwebsockets::handshake::generate_key()
+    );
+    let mut stream = loop {
+        match TcpStream::connect(server).await {
+            Ok(stream) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => tokio::task::yield_now().await,
+            Err(err) => panic!("{err}"),
+        }
+    };
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
+
+async fn reverse_waiter(server: SocketAddr, reverse: SocketAddr) -> WebSocket<TcpStream> {
+    let mut stream = reverse_request(server, reverse, false).await;
+    assert!(read_upgrade(&mut stream).await.contains(REVERSE_PROTOCOL));
+    let mut ws = WebSocket::after_handshake(stream, Role::Client);
+    ws.set_auto_apply_mask(false);
+    ws
 }
 
 #[rstest]
 #[timeout(Duration::from_secs(5))]
 #[tokio::test]
-async fn test_reverse_tunnel_timeout_disabled(dns_resolver: DnsResolver) {
+async fn test_reverse_tunnel_shared_listener(server_no_tls: Server, no_restrictions: RestrictionsRules) {
+    let server = server_no_tls.config.bind;
+    let task = tokio::spawn(server_no_tls.serve(no_restrictions));
+    defer! { task.abort(); };
+    let reverse = free_addr().0;
+    let mut ws = reverse_waiter(server, reverse).await;
+    // Until START the legacy request is the only eligible consumer.
+    let mut legacy = reverse_request(server, reverse, true).await;
+    let mut first = TcpStream::connect(reverse).await.unwrap();
+    assert!(read_upgrade(&mut legacy).await.starts_with("HTTP/1.1 101"));
+    let mut legacy = WebSocket::after_handshake(legacy, Role::Client);
+    ws.write_frame(Frame::text(Payload::Borrowed(b"START"))).await.unwrap();
+    let mut second = TcpStream::connect(reverse).await.unwrap();
+    assert_eq!(ws.read_frame().await.unwrap().payload.as_ref(), b"READY");
+    ws.write_frame(Frame::text(Payload::Borrowed(b"ACK"))).await.unwrap();
+    first.write_all(b"old").await.unwrap();
+    second.write_all(b"new").await.unwrap();
+    assert_eq!(legacy.read_frame().await.unwrap().payload.as_ref(), b"old");
+    assert_eq!(ws.read_frame().await.unwrap().payload.as_ref(), b"new");
+}
+
+#[rstest]
+#[case::missing_start(None)]
+#[case::missing_ack(Some(b"START".as_slice()))]
+#[case::invalid_signal(Some(b"INVALID".as_slice()))]
+#[timeout(Duration::from_secs(15))]
+#[tokio::test]
+async fn test_reverse_tunnel_failed_handoff(
+    mut server_no_tls: Server,
+    no_restrictions: RestrictionsRules,
+    #[case] signal: Option<&'static [u8]>,
+) {
+    Arc::get_mut(&mut server_no_tls.config)
+        .unwrap()
+        .websocket_ping_frequency = None;
+    let server = server_no_tls.config.bind;
+    let task = tokio::spawn(server_no_tls.serve(no_restrictions));
+    defer! { task.abort(); };
+    let reverse = free_addr().0;
+    let mut ws = reverse_waiter(server, reverse).await;
+    let mut visitor = TcpStream::connect(reverse).await.unwrap();
+    if let Some(message) = signal {
+        ws.write_frame(Frame::text(Payload::Borrowed(message))).await.unwrap();
+    }
+    if signal == Some(b"START") {
+        assert_eq!(ws.read_frame().await.unwrap().payload.as_ref(), b"READY");
+        assert_eq!(visitor.read_u8().await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+    assert_eq!(
+        ws.into_inner().read_u8().await.unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    if signal != Some(b"START") {
+        // Without START the original visitor must still be available to a legacy client.
+        let mut legacy = reverse_request(server, reverse, true).await;
+        assert!(
+            read_upgrade(&mut legacy)
+                .await
+                .to_ascii_lowercase()
+                .contains("sec-websocket-protocol: v1")
+        );
+        visitor.write_all(b"queued").await.unwrap();
+        let mut legacy = WebSocket::after_handshake(legacy, Role::Client);
+        assert_eq!(legacy.read_frame().await.unwrap().payload.as_ref(), b"queued");
+    }
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+async fn test_reverse_tunnel_disconnected_waiter(mut server_no_tls: Server, no_restrictions: RestrictionsRules) {
+    Arc::get_mut(&mut server_no_tls.config)
+        .unwrap()
+        .remote_server_idle_timeout = Duration::from_millis(200);
+    let server = server_no_tls.config.bind;
+    let task = tokio::spawn(server_no_tls.serve(no_restrictions));
+    defer! { task.abort(); };
+    let reverse = free_addr().0;
+    let mut ws = reverse_waiter(server, reverse).await;
+    ws.write_frame(Frame::text(Payload::Borrowed(b"START"))).await.unwrap();
+    ws.write_frame(Frame::new(true, OpCode::Ping, None, Payload::Borrowed(b"")))
+        .await
+        .unwrap();
+    assert_eq!(ws.read_frame().await.unwrap().opcode, OpCode::Pong);
+    drop(ws);
+    while TcpListener::bind(reverse).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn read_upgrade(stream: &mut TcpStream) -> String {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        headers.push(stream.read_u8().await.unwrap());
+    }
+    String::from_utf8(headers).unwrap()
+}
+
+#[rstest]
+#[case::missing_protocol(false)]
+#[case::ping_without_pong(true)]
+#[timeout(Duration::from_secs(6))]
+#[tokio::test]
+async fn test_reverse_tunnel_invalid_peer(dns_resolver: DnsResolver, #[case] ping_without_pong: bool) {
     let server = TcpListener::bind(free_addr().0).await.unwrap();
-    let client = client_ws(server.local_addr().unwrap().port(), dns_resolver.clone()).await;
+    let mut client = client_ws(server.local_addr().unwrap().port(), dns_resolver.clone()).await;
+    Arc::make_mut(&mut client.config).websocket_ping_frequency = Some(Duration::from_millis(150));
     let (reverse_addr, reverse_host) = free_addr();
+    let endpoint = TcpListener::bind(free_addr().0).await.unwrap();
     let connector = TcpUpstreamConnector::new(
         Host::Ipv4(Ipv4Addr::LOCALHOST),
-        free_port(),
+        endpoint.local_addr().unwrap().port(),
         SoMark::new(None),
         Duration::from_secs(1),
         dns_resolver,
@@ -425,17 +606,54 @@ async fn test_reverse_tunnel_timeout_disabled(dns_resolver: DnsResolver) {
     defer! { client_h.abort(); };
 
     let (mut pending, _) = server.accept().await.unwrap();
-    let mut request = Vec::new();
-    while !request.ends_with(b"\r\n\r\n") {
-        request.push(pending.read_u8().await.unwrap());
+    // The pool may open a spare connection, so require a fresh GET to prove a retry.
+    assert!(read_upgrade(&mut pending).await.starts_with("GET "));
+    if ping_without_pong {
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Protocol: {REVERSE_PROTOCOL}\r\n\r\n"
+        );
+        pending.write_all(response.as_bytes()).await.unwrap();
+        let mut ws = WebSocket::after_handshake(pending, Role::Server);
+        ws.set_auto_pong(false);
+        assert_eq!(ws.read_frame().await.unwrap().payload.as_ref(), b"START");
+        for _ in 0..3 {
+            assert_eq!(ws.read_frame().await.unwrap().opcode, OpCode::Ping);
+            ws.write_frame(Frame::new(true, OpCode::Ping, None, Payload::Borrowed(b"peer")))
+                .await
+                .unwrap();
+            let reply = ws.read_frame().await.unwrap();
+            assert_eq!(reply.opcode, OpCode::Pong);
+            assert_eq!(reply.payload.as_ref(), b"peer");
+        }
+        // A fourth Ping would mean the peer's Ping incorrectly reset the counter.
+        assert_eq!(
+            ws.into_inner().read_u8().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        tokio::select! {
+            result = endpoint.accept() => panic!("Unexpected local dial: {result:?}"),
+            _ = async {
+                let (mut retry, _) = server.accept().await.unwrap();
+                assert!(read_upgrade(&mut retry).await.starts_with("GET "));
+            } => {}
+        }
+        return;
     }
-    assert!(request.starts_with(b"GET "));
-    // Zero means unlimited waiting, rather than an immediately expired attempt.
+    // The handshake deadline must not expire immediately.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), pending.read_u8())
             .await
             .is_err()
     );
+    // A missing negotiated protocol must never trigger a local dial or a START frame.
+    pending
+        .write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::select! {
+        result = endpoint.accept() => panic!("Unexpected local dial: {result:?}"),
+        result = pending.read_u8() => assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof),
+    }
 }
 
 #[rstest]

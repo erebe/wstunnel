@@ -20,26 +20,34 @@ use tracing::{Instrument, Span, info};
 /// queue of the server socket overflows and the kernel starts dropping SYNs.
 const PENDING_CONNECTIONS_BUFFER: usize = 1024;
 
+type Visitor<T> = (
+    (<T as DownstreamListener>::Reader, <T as DownstreamListener>::Writer),
+    RemoteAddr,
+);
+
+/// Holding the receiver keeps the listener alive. Dropping it unregisters this waiter,
+/// including when the WebSocket closes before a visitor arrives.
+pub(super) struct ReverseWaiter<T: DownstreamListener>(async_channel::Receiver<Visitor<T>>);
+
+impl<T: DownstreamListener> ReverseWaiter<T> {
+    pub(super) async fn accept(self) -> anyhow::Result<Visitor<T>> {
+        self.0
+            .recv()
+            .await
+            .map_err(|_| anyhow!("listening reverse server stopped"))
+    }
+}
+
 struct ReverseTunnelItem<T: DownstreamListener> {
-    #[allow(clippy::type_complexity)]
-    receiver: async_channel::Receiver<(
-        (<T as DownstreamListener>::Reader, <T as DownstreamListener>::Writer),
-        RemoteAddr,
-    )>,
+    receiver: async_channel::Receiver<Visitor<T>>,
     nb_seen_clients: Arc<AtomicUsize>,
     server_task: AbortHandle,
 }
 
 impl<T: DownstreamListener> ReverseTunnelItem<T> {
-    #[allow(clippy::type_complexity)]
-    pub fn get_cnx_awaiter(
-        &self,
-    ) -> async_channel::Receiver<(
-        (<T as DownstreamListener>::Reader, <T as DownstreamListener>::Writer),
-        RemoteAddr,
-    )> {
+    fn get_cnx_awaiter(&self) -> ReverseWaiter<T> {
         self.nb_seen_clients.fetch_add(1, Ordering::Relaxed);
-        self.receiver.clone()
+        ReverseWaiter(self.receiver.clone())
     }
 }
 
@@ -60,16 +68,13 @@ impl<T: DownstreamListener> ReverseTunnelServer<T> {
         }
     }
 
-    pub async fn run_listening_server(
+    pub(super) async fn prepare_listener(
         &self,
         executor: &impl TokioExecutorRef,
         bind_addr: SocketAddr,
         idle_timeout: Duration,
         gen_listening_server: impl Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<(
-        (<T as DownstreamListener>::Reader, <T as DownstreamListener>::Writer),
-        RemoteAddr,
-    )>
+    ) -> anyhow::Result<ReverseWaiter<T>>
     where
         T: DownstreamListener + Send + 'static,
     {
@@ -83,7 +88,7 @@ impl<T: DownstreamListener> ReverseTunnelServer<T> {
         } else {
             let listening_server = gen_listening_server.await?;
             let (tx, rx) = async_channel::bounded(PENDING_CONNECTIONS_BUFFER);
-            let nb_seen_clients = Arc::new(AtomicUsize::new(0));
+            let nb_seen_clients = Arc::new(AtomicUsize::new(1));
             let seen_clients = nb_seen_clients.clone();
             let server = self.servers.clone();
             let local_srv2 = bind_addr;
@@ -149,31 +154,49 @@ impl<T: DownstreamListener> ReverseTunnelServer<T> {
                 info!("Stopping listening reverse server");
             }.instrument(Span::current());
 
+            let cnx_awaiter = ReverseWaiter(rx.clone());
             let item = ReverseTunnelItem {
                 receiver: rx,
                 nb_seen_clients,
                 server_task: executor.spawn(fut),
             };
-            let cnx_awaiter = item.get_cnx_awaiter();
             self.servers.lock().insert(bind_addr, item);
             cnx_awaiter
         };
+        Ok(cnx)
+    }
 
+    pub async fn run_listening_server(
+        &self,
+        executor: &impl TokioExecutorRef,
+        bind_addr: SocketAddr,
+        idle_timeout: Duration,
+        gen_listening_server: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<Visitor<T>>
+    where
+        T: DownstreamListener + Send + 'static,
+    {
+        let waiter = self
+            .prepare_listener(executor, bind_addr, idle_timeout, gen_listening_server)
+            .await?;
+        waiter.accept_with_timeout(idle_timeout).await
+    }
+}
+
+impl<T: DownstreamListener> ReverseWaiter<T> {
+    pub(super) async fn accept_with_timeout(self, idle_timeout: Duration) -> anyhow::Result<Visitor<T>> {
         // Waiting for a visitor cannot last forever: nothing here notices that the client went
         // away, because the request is still pending and hyper keeps this future alive instead of
         // cancelling it. A client that died while waiting would stay in the pool of awaiters and
         // take incoming connections away from the live ones, which then fail with a closed
         // session. Giving up after the idle timeout drops that awaiter; a client that is still
         // alive simply re-sends its reverse tunnel request.
-        let mut cnx = match time::timeout(idle_timeout, cnx.recv()).await {
-            Ok(cnx) => cnx.map_err(|_| anyhow!("listening reverse server stopped"))?,
-            Err(_) => {
-                return Err(anyhow!(
-                    "no connection to forward after {}s, client should ask again",
-                    idle_timeout.as_secs()
-                ));
-            }
-        };
+        let mut cnx = time::timeout(idle_timeout, self.accept()).await.map_err(|_| {
+            anyhow!(
+                "no connection to forward after {}s, client should ask again",
+                idle_timeout.as_secs()
+            )
+        })??;
         let _ = cnx.0.1.on_tunnel_ready(Ok(())).await;
         Ok(cnx)
     }

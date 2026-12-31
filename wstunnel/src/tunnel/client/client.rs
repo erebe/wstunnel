@@ -198,8 +198,8 @@ impl<E: TokioExecutorRef> Client<E> {
                 id = request_id.to_string(),
                 remote = format!("{}:{}", remote_addr.host, remote_addr.port)
             );
-            // A reverse request waits for an incoming connection before the server replies.
-            // WebSocket pings have not started yet, so a silently lost request needs a deadline.
+            // Bound the handshake (including the visitor wait on legacy servers), not the
+            // negotiated WebSocket wait, which has its own heartbeat.
             let connect = async {
                 match client.config.remote_addr.scheme() {
                     TransportScheme::Ws | TransportScheme::Wss => {
@@ -227,7 +227,9 @@ impl<E: TokioExecutorRef> Client<E> {
             }
             .instrument(span.clone());
 
-            let (ws_rx, ws_tx, response) = match tokio::time::timeout(REVERSE_TUNNEL_REPLY_TIMEOUT, connect).await {
+            let (mut ws_rx, mut ws_tx, response) = match tokio::time::timeout(REVERSE_TUNNEL_REPLY_TIMEOUT, connect)
+                .await
+            {
                 Ok(Ok(tunnel)) => tunnel,
                 Ok(Err(err)) => {
                     let delay = reconnect_delay();
@@ -246,6 +248,27 @@ impl<E: TokioExecutorRef> Client<E> {
                     continue;
                 }
             };
+            if let (LocalProtocol::ReverseTcp, TransportReader::Websocket(rx), TransportWriter::Websocket(tx)) =
+                (&remote_addr.protocol, &mut ws_rx, &mut ws_tx)
+            {
+                use tunnel::transport::websocket::{REVERSE_PROTOCOL, wait_for_ready};
+                let result = match response.headers.get(hyper::header::SEC_WEBSOCKET_PROTOCOL) {
+                    Some(protocol) if protocol == REVERSE_PROTOCOL => {
+                        wait_for_ready(rx, tx, client.config.websocket_ping_frequency)
+                            .instrument(span.clone())
+                            .await
+                    }
+                    Some(protocol) if protocol == "v1" => Ok(()),
+                    _ => Err(anyhow::anyhow!("missing or invalid reverse TCP subprotocol")),
+                };
+                if let Err(err) = result {
+                    drop((ws_rx, ws_tx));
+                    let delay = reconnect_delay();
+                    event!(parent: &span, Level::WARN, "Reverse TCP wait failed: {err}; retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
             reconnect_delay = new_reconnect_delay(self.reverse_tunnel_connection_retry_max_backoff);
 
             // Connect to endpoint

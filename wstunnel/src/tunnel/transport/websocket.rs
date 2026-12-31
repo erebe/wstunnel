@@ -1,9 +1,9 @@
 use super::io::{MAX_PACKET_LENGTH, TransportRead, TransportWrite};
-use crate::tunnel::RemoteAddr;
 use crate::tunnel::client::Client;
 use crate::tunnel::client::connection_pool::{L4ReadHalf, L4Stream, L4WriteHalf};
 use crate::tunnel::transport::headers_from_file;
 use crate::tunnel::transport::jwt::{JWT_HEADER_PREFIX, tunnel_to_jwt_token};
+use crate::tunnel::{LocalProtocol, RemoteAddr};
 use anyhow::{Context, anyhow};
 use bytes::{Bytes, BytesMut};
 use either::Either;
@@ -22,6 +22,7 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -30,6 +31,92 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_rustls::server::TlsStream;
 use tracing::trace;
 use uuid::Uuid;
+
+pub(crate) const REVERSE_PROTOCOL: &str = "wstunnel-reverse-tcp-v1";
+
+// Keep the JWT last: legacy servers parse everything after JWT_HEADER_PREFIX as the token.
+fn protocols(dest: &RemoteAddr, request_id: Uuid) -> String {
+    let jwt = tunnel_to_jwt_token(request_id, dest);
+    match dest.protocol {
+        LocalProtocol::ReverseTcp => format!("v1, {REVERSE_PROTOCOL}, {JWT_HEADER_PREFIX}{jwt}"),
+        _ => format!("v1, {JWT_HEADER_PREFIX}{jwt}"),
+    }
+}
+
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn wait_for_ready(
+    rx: &mut WebsocketTransportRead,
+    tx: &mut WebsocketTransportWrite,
+    frequency: Option<Duration>,
+) -> anyhow::Result<()> {
+    tx.signal(b"START").await?;
+    wait_for_signal(rx, tx, frequency, std::future::pending::<anyhow::Result<()>>()).await?;
+    tx.signal(b"ACK").await
+}
+
+pub(crate) async fn wait_for_visitor<T>(
+    rx: &mut WebsocketTransportRead,
+    tx: &mut WebsocketTransportWrite,
+    frequency: Option<Duration>,
+    accept: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    // Do not dequeue a visitor until the client confirms it saw the selected protocol.
+    let start = tokio::time::timeout(SIGNAL_TIMEOUT, rx.inner.read_frame(&mut frame_reader)).await??;
+    anyhow::ensure!(
+        start.fin && start.opcode == OpCode::Text && start.payload.as_ref() == b"START",
+        "expected reverse TCP START"
+    );
+    wait_for_signal(rx, tx, frequency, accept)
+        .await?
+        .ok_or_else(|| anyhow!("unexpected reverse TCP READY"))
+}
+
+// Keep the same read future across timer ticks and accept: fastwebsockets can consume
+// a partial frame before yielding. ACK gives us a clean frame boundary for handoff.
+async fn wait_for_signal<T>(
+    rx: &mut WebsocketTransportRead,
+    tx: &mut WebsocketTransportWrite,
+    frequency: Option<Duration>,
+    accept: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<Option<T>> {
+    let period = frequency.unwrap_or(SIGNAL_TIMEOUT);
+    let mut heartbeat = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tokio::pin!(accept);
+    let mut visitor = None;
+    loop {
+        let mut callback = frame_reader;
+        let read = rx.inner.read_frame(&mut callback);
+        tokio::pin!(read);
+        let frame = loop {
+            tokio::select! {
+                biased;
+                frame = &mut read => break frame?,
+                result = &mut accept, if visitor.is_none() => {
+                    visitor = Some(result?);
+                    tx.signal(b"READY").await?;
+                    heartbeat.reset_after(SIGNAL_TIMEOUT);
+                }
+                _ = heartbeat.tick(), if frequency.is_some() || visitor.is_some() => {
+                    anyhow::ensure!(visitor.is_none(), "reverse TCP acknowledgement timed out");
+                    tx.ping().await?;
+                    tx.inner.flush().await?;
+                }
+            }
+        };
+        match frame.opcode {
+            OpCode::Ping => {
+                tx.inner.write_frame(Frame::pong(frame.payload)).await?;
+                tx.inner.flush().await?;
+            }
+            OpCode::Pong => rx.in_flight_ping.store(0, Relaxed),
+            OpCode::Text if frame.fin && visitor.is_some() && frame.payload.as_ref() == b"ACK" => return Ok(visitor),
+            OpCode::Text if frame.fin && visitor.is_none() && frame.payload.as_ref() == b"READY" => return Ok(None),
+            _ => anyhow::bail!("unexpected reverse TCP frame: {:?}", frame.opcode),
+        }
+    }
+}
 
 pub struct WebsocketTransportWrite {
     inner: WebSocketWrite<L4WriteHalf>,
@@ -40,6 +127,12 @@ pub struct WebsocketTransportWrite {
 }
 
 impl WebsocketTransportWrite {
+    async fn signal(&mut self, message: &'static [u8]) -> anyhow::Result<()> {
+        self.inner.write_frame(Frame::text(Payload::Borrowed(message))).await?;
+        self.inner.flush().await?;
+        Ok(())
+    }
+
     pub fn new(
         ws: WebSocketWrite<L4WriteHalf>,
         (pending_operations, notify): (Receiver<Frame<'static>>, Arc<Notify>),
@@ -270,10 +363,7 @@ pub async fn connect(
         .header(CONNECTION, "upgrade")
         .header(SEC_WEBSOCKET_KEY, fastwebsockets::handshake::generate_key())
         .header(SEC_WEBSOCKET_VERSION, "13")
-        .header(
-            SEC_WEBSOCKET_PROTOCOL,
-            format!("v1, {}{}", JWT_HEADER_PREFIX, tunnel_to_jwt_token(request_id, dest_addr)),
-        )
+        .header(SEC_WEBSOCKET_PROTOCOL, protocols(dest_addr, request_id))
         .version(hyper::Version::HTTP_11);
 
     let headers = match req.headers_mut() {

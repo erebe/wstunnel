@@ -1,9 +1,10 @@
+use super::server::PreparedTunnel;
 use crate::executor::TokioExecutorRef;
 use crate::restrictions::types::RestrictionsRules;
 use crate::tunnel::server::Server;
 use crate::tunnel::server::utils::{HttpResponse, bad_request, inject_cookie};
 use crate::tunnel::transport;
-use crate::tunnel::transport::websocket::mk_websocket_tunnel;
+use crate::tunnel::transport::websocket::{REVERSE_PROTOCOL, mk_websocket_tunnel, wait_for_visitor};
 use fastwebsockets::Role;
 use http_body_util::Either;
 use http_body_util::combinators::BoxBody;
@@ -28,8 +29,13 @@ pub(super) async fn ws_server_upgrade(
     }
 
     let mask_frame = server.config.websocket_mask_frame;
-    let (remote_addr, local_rx, local_tx, need_cookie) = match server
-        .handle_tunnel_request(restrictions, restrict_path_prefix, client_addr, &req)
+    let persistent_reverse_tcp = req
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.split(',').any(|p| p.trim() == REVERSE_PROTOCOL));
+    let tunnel = match server
+        .prepare_tunnel(restrictions, restrict_path_prefix, client_addr, &req, persistent_reverse_tcp)
         .await
     {
         Ok(ret) => ret,
@@ -44,10 +50,23 @@ pub(super) async fn ws_server_upgrade(
         }
     };
 
+    let mut response = Response::from_parts(response.into_parts().0, Either::Right(BoxBody::default()));
+    let protocol = match &tunnel {
+        PreparedTunnel::Waiting(_) => REVERSE_PROTOCOL,
+        PreparedTunnel::Connected(remote, _, _, cookie) => {
+            if *cookie && inject_cookie(&mut response, remote).is_err() {
+                return bad_request();
+            }
+            "v1"
+        }
+    };
+    response
+        .headers_mut()
+        .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
     let executor = server.executor.clone();
     server.executor.spawn(
         async move {
-            let (ws_rx, ws_tx) = match fut.await {
+            let (mut ws_rx, mut ws_tx) = match fut.await {
                 Ok(ws) => match mk_websocket_tunnel(ws, Role::Server, mask_frame) {
                     Ok(ws) => ws,
                     Err(err) => {
@@ -58,6 +77,13 @@ pub(super) async fn ws_server_upgrade(
                 Err(err) => {
                     error!("Error during http upgrade request: {:?}", err);
                     return Err(anyhow::Error::from(err));
+                }
+            };
+            let (local_rx, local_tx) = match tunnel {
+                PreparedTunnel::Connected(_, rx, tx, _) => (rx, tx),
+                PreparedTunnel::Waiting(waiter) => {
+                    let frequency = server.config.websocket_ping_frequency;
+                    wait_for_visitor(&mut ws_rx, &mut ws_tx, frequency, waiter.accept()).await?
                 }
             };
             let (close_tx, close_rx) = oneshot::channel::<()>();
@@ -76,15 +102,6 @@ pub(super) async fn ws_server_upgrade(
         }
         .instrument(Span::current()),
     );
-
-    let mut response = Response::from_parts(response.into_parts().0, Either::Right(BoxBody::default()));
-    if need_cookie && inject_cookie(&mut response, &remote_addr).is_err() {
-        return bad_request();
-    }
-
-    response
-        .headers_mut()
-        .insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static("v1"));
 
     response
 }
