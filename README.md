@@ -284,6 +284,14 @@ Options:
           
           [env: WSTUNNEL_DNS_PREFER_IPV4=]
 
+      --monitoring-address <IP:PORT>
+          Answer health probes over plain HTTP on this address, apart from the local tunnels. Disabled by default.
+          GET /healthz returns 200 while the client is running.
+          It does not check that the wstunnel server is reachable, nor that tunnels work
+          Example: --monitoring-address 127.0.0.1:9090
+          
+          [env: WSTUNNEL_MONITORING_ADDRESS=]
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -412,6 +420,14 @@ Options:
           Default is 190 seconds/3min
           
           [default: 3m]
+
+      --monitoring-address <IP:PORT>
+          Answer health probes over plain HTTP on this address, apart from the tunnel port. Disabled by default.
+          GET /healthz returns 200 while the server is running.
+          It covers the TCP listener, not the UDP one of --enable-webtransport
+          Example: --monitoring-address 127.0.0.1:9090
+          
+          [env: WSTUNNEL_MONITORING_ADDRESS=]
 
   -h, --help
           Print help (see a summary with '-h')

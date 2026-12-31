@@ -89,6 +89,7 @@ fn server_no_tls(dns_resolver: DnsResolver) -> Server {
         http_proxy: None,
         remote_server_idle_timeout: Duration::from_secs(30),
         enable_webtransport: false,
+        monitoring_address: None,
     };
     Server::new(server_config, DefaultTokioExecutor::default())
 }
@@ -115,6 +116,7 @@ fn server_webtransport(dns_resolver: DnsResolver) -> Server {
         http_proxy: None,
         remote_server_idle_timeout: Duration::from_secs(30),
         enable_webtransport: true,
+        monitoring_address: None,
     };
     Server::new(server_config, DefaultTokioExecutor::default())
 }
@@ -840,4 +842,109 @@ async fn test_tls_rejected_certificate_is_logged_on_client(
             .any(|line| line.contains("TLS handshake") && line.contains("UnknownIssuer")),
         "the certificate rejection should be logged on the client, captured logs:\n{logs}"
     );
+}
+
+/// Send a plain HTTP GET, waiting for the port to be bound, and return the status and the body.
+async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+    let mut stream = loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+
+    let (head, body) = response.split_once("\r\n\r\n").expect("not an HTTP response");
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, body.to_string())
+}
+
+/// `server_no_tls`, with its health probes served on the returned address.
+fn with_monitoring(server: Server) -> (Server, SocketAddr) {
+    let addr = free_addr().0;
+    let mut config = Arc::into_inner(server.config).expect("the server config is not shared yet");
+    config.monitoring_address = Some(addr);
+    (Server::new(config, DefaultTokioExecutor::default()), addr)
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_server_health_check(server_no_tls: Server, no_restrictions: RestrictionsRules) {
+    let (server, monitoring) = with_monitoring(server_no_tls);
+    let tunnel_port = server.config.bind;
+    let server_h = tokio::spawn(server.serve(no_restrictions));
+    defer! { server_h.abort(); };
+
+    // A probe that never sends its request must not hold back the next ones
+    http_get(monitoring, "/healthz").await;
+    let _silent = TcpStream::connect(monitoring).await.unwrap();
+
+    assert_eq!(http_get(monitoring, "/healthz").await, (200, "ok\n".to_string()));
+    assert_eq!(http_get(monitoring, "/").await.0, 404);
+    assert_eq!(http_get(monitoring, "/healthz/foo").await.0, 404);
+
+    // The endpoint is not exposed on the port of the tunnels
+    assert_eq!(http_get(tunnel_port, "/healthz").await.0, 400);
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_server_fails_to_start_when_monitoring_address_is_taken(
+    server_no_tls: Server,
+    no_restrictions: RestrictionsRules,
+) {
+    let (server, monitoring) = with_monitoring(server_no_tls);
+    let _taken = TcpListener::bind(monitoring).await.unwrap();
+
+    let err = server.serve(no_restrictions).await.unwrap_err();
+    assert!(err.to_string().contains(&monitoring.to_string()), "{err:?}");
+}
+
+#[cfg(feature = "clap")]
+#[rstest]
+// With idle connections, the client waits for the server before listening for its tunnels
+#[case::no_idle_connection("0")]
+#[case::idle_connection("1")]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_client_health_check(
+    #[from(dns_resolver)] _crypto_provider: DnsResolver,
+    #[case] connection_min_idle: &str,
+) {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct ClientArgs {
+        #[command(flatten)]
+        client: crate::config::ClientCreationRequest,
+    }
+
+    let monitoring = free_addr().0;
+    let args = ClientArgs::parse_from([
+        "wstunnel",
+        "--monitoring-address",
+        &monitoring.to_string(),
+        "--connection-min-idle",
+        connection_min_idle,
+        "-L",
+        &format!("tcp://{}:localhost:80", free_addr().0),
+        // Nobody listens there: the client is healthy even if the server is not reachable
+        &format!("ws://{}", free_addr().0),
+    ]);
+    let client_h = tokio::spawn(crate::run_client(args.client, DefaultTokioExecutor::default()));
+    defer! { client_h.abort(); };
+
+    // Twice, as the client has to keep on answering
+    assert_eq!(http_get(monitoring, "/healthz").await, (200, "ok\n".to_string()));
+    assert_eq!(http_get(monitoring, "/healthz").await, (200, "ok\n".to_string()));
+    assert_eq!(http_get(monitoring, "/").await.0, 404);
 }
