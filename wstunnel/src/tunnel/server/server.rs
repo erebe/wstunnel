@@ -1,4 +1,5 @@
 use crate::executor::DefaultTokioExecutor;
+use crate::monitoring::MonitoringListener;
 use crate::protocols;
 use crate::protocols::dns::DnsResolver;
 use crate::protocols::tls;
@@ -39,6 +40,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::select;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tracing::{Instrument, Level, Span, error, info, span, warn};
@@ -68,6 +70,8 @@ pub struct ServerConfig {
     /// Additionally serve WebTransport over UDP on the same port as the TCP listener.
     /// Requires TLS, since QUIC mandates TLS 1.3.
     pub enable_webtransport: bool,
+    /// Where to answer health probes, over plain HTTP. Disabled when `None`.
+    pub monitoring_address: Option<SocketAddr>,
 }
 
 #[derive(Clone)]
@@ -445,6 +449,7 @@ impl<E: crate::TokioExecutorRef> Server<E> {
             .with_context(|| format!("Failed to bind to socket on {}", self.config.bind))?;
         // Differs from `config.bind` for port 0.
         info!("Starting wstunnel server listening on {}", listener.local_addr()?);
+        let monitoring = MonitoringListener::bind(self.config.monitoring_address).await?;
 
         // WebTransport needs its own UDP socket, so it runs as a sibling of the TCP accept loop
         // below. One server process then answers websocket, http2 and webtransport clients.
@@ -465,7 +470,11 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         }
 
         loop {
-            let (stream, peer_addr) = match listener.accept().await {
+            let cnx = select! {
+                cnx = listener.accept() => cnx,
+                _ = monitoring.answer_probe(&self.executor) => continue,
+            };
+            let (stream, peer_addr) = match cnx {
                 Ok(ret) => ret,
                 Err(err) => {
                     warn!("Error while accepting connection {:?}", err);
@@ -591,6 +600,7 @@ impl Debug for ServerConfig {
             .field("tls", &self.tls.is_some())
             .field("remote_server_idle_timeout", &self.remote_server_idle_timeout)
             .field("enable_webtransport", &self.enable_webtransport)
+            .field("monitoring_address", &self.monitoring_address)
             .field(
                 "mTLS",
                 &self

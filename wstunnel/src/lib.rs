@@ -1,6 +1,7 @@
 pub mod config;
 mod embedded_certificate;
 pub mod executor;
+mod monitoring;
 mod protocols;
 mod restrictions;
 mod somark;
@@ -10,6 +11,7 @@ pub mod tunnel;
 
 use crate::config::{ClientCreationRequest, DEFAULT_CLIENT_UPGRADE_PATH_PREFIX, ServerCreationRequest};
 use crate::executor::{TokioExecutor, TokioExecutorRef};
+use crate::monitoring::MonitoringListener;
 use crate::protocols::dns::DnsResolver;
 use crate::protocols::tls;
 use crate::restrictions::types::RestrictionsRules;
@@ -41,6 +43,16 @@ use tracing::{error, info};
 use url::Url;
 
 pub async fn run_client(args: ClientCreationRequest, executor: impl TokioExecutor) -> anyhow::Result<()> {
+    // Creating the tunnels waits for the server when --connection-min-idle is set, so probes have
+    // to be answered from there on.
+    let monitoring = MonitoringListener::bind(args.monitoring_address).await?;
+    let exec = executor.ref_clone();
+    monitoring
+        .answer_probes_during(&exec, run_client_impl(args, executor))
+        .await
+}
+
+async fn run_client_impl(args: ClientCreationRequest, executor: impl TokioExecutor) -> anyhow::Result<()> {
     let tunnels = create_client_tunnels(args, executor.ref_clone()).await?;
 
     // Start all tunnels
@@ -582,6 +594,7 @@ async fn run_server_impl(args: ServerCreationRequest, executor: impl TokioExecut
         // wts:// on the server means "TLS, and also serve webtransport", so it implies the flag.
         // The TCP listener still runs, serving websocket and http2 as usual.
         enable_webtransport: args.enable_webtransport || is_webtransport,
+        monitoring_address: args.monitoring_address,
     };
     let server = Server::new(server_config, executor);
 

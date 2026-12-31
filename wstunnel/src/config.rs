@@ -254,6 +254,21 @@ pub struct ClientCreationRequest {
         )
     )]
     pub dns_resolver_prefer_ipv4: bool,
+
+    /// Answer health probes over plain HTTP on this address, apart from the local tunnels. Disabled by default.
+    /// GET /healthz returns 200 while the client is running.
+    /// It does not check that the wstunnel server is reachable, nor that tunnels work
+    /// Example: --monitoring-address 127.0.0.1:9090
+    #[cfg_attr(
+        feature = "clap",
+        arg(
+            long,
+            value_name = "IP:PORT",
+            verbatim_doc_comment,
+            env = "WSTUNNEL_MONITORING_ADDRESS"
+        )
+    )]
+    pub monitoring_address: Option<SocketAddr>,
 }
 
 #[derive(Debug)]
@@ -421,6 +436,21 @@ pub struct ServerCreationRequest {
         verbatim_doc_comment,
     ))]
     pub remote_to_local_server_idle_timeout: Duration,
+
+    /// Answer health probes over plain HTTP on this address, apart from the tunnel port. Disabled by default.
+    /// GET /healthz returns 200 while the server is running.
+    /// It covers the TCP listener, not the UDP one of --enable-webtransport
+    /// Example: --monitoring-address 127.0.0.1:9090
+    #[cfg_attr(
+        feature = "clap",
+        arg(
+            long,
+            value_name = "IP:PORT",
+            verbatim_doc_comment,
+            env = "WSTUNNEL_MONITORING_ADDRESS"
+        )
+    )]
+    pub monitoring_address: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
