@@ -1,9 +1,9 @@
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail, ensure};
+use http_auth::{PasswordClient, PasswordParams};
+use std::sync::LazyLock;
 use std::{io, vec};
 use tokio::task::JoinSet;
 
-use base64::Engine;
-use bytes::BytesMut;
 use log::warn;
 use socket2::{SockRef, TcpKeepalive};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -144,68 +144,226 @@ pub async fn connect_with_http_proxy(
 ) -> Result<TcpStream, anyhow::Error> {
     let proxy_host = proxy.host().context("Cannot parse proxy host")?.to_owned();
     let proxy_port = proxy.port_or_known_default().unwrap_or(80);
+    let open_proxy = || connect(&proxy_host, proxy_port, so_mark, connect_timeout, dns_resolver);
+    let authority = format!("{host}:{port}");
 
     info!("Connecting to http proxy {}:{}", proxy_host, proxy_port);
-    let mut socket = connect(&proxy_host, proxy_port, so_mark, connect_timeout, dns_resolver).await?;
+    let mut socket = open_proxy().await?;
     debug!("Connected to http proxy {}", socket.peer_addr()?);
 
-    let authorization = if let Some((user, password)) = proxy.password().map(|p| (proxy.username(), p)) {
-        let user = urlencoding::decode(user).with_context(|| format!("Cannot urldecode proxy user: {user}"))?;
-        let password =
-            urlencoding::decode(password).with_context(|| format!("Cannot urldecode proxy password: {password}"))?;
-        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-        format!("Proxy-Authorization: Basic {creds}\r\n")
-    } else {
-        "".to_string()
-    };
-
-    let connect_request = format!("CONNECT {host}:{port} HTTP/1.0\r\nHost: {host}:{port}\r\n{authorization}\r\n");
-    debug!("Sending request:\n{}", connect_request);
-    socket.write_all(connect_request.as_bytes()).await?;
-
-    let mut buf = BytesMut::with_capacity(1024);
+    let mut auth = None;
+    let mut stale_retry = false;
+    let mut reused = false;
+    let mut head = Vec::new();
     loop {
-        let nb_bytes = tokio::time::timeout(connect_timeout, socket.read_buf(&mut buf)).await;
-        match nb_bytes {
-            Ok(Ok(0)) => {
-                return Err(anyhow!(
-                    "Cannot connect to http proxy. Proxy closed the connection without returning any response"
-                ));
+        let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        if let Some(auth) = &mut auth {
+            let authorization = proxy_authorization(auth, proxy, &authority)?;
+            request.push_str("Proxy-Authorization: ");
+            request.push_str(&authorization);
+            request.push_str("\r\n");
+        }
+        request.push_str("\r\n");
+
+        let exchange = timeout(connect_timeout, async {
+            socket
+                .write_all(request.as_bytes())
+                .await
+                .context("Cannot write HTTP proxy CONNECT")?;
+            loop {
+                read_proxy_head(&mut socket, &mut head)
+                    .await
+                    .context("Cannot read HTTP proxy response")?;
+                let mut headers = [httparse::EMPTY_HEADER; 128];
+                let mut response = httparse::Response::new(&mut headers);
+                ensure!(response.parse(&head)?.is_complete(), "Incomplete HTTP proxy response");
+                match response.code.context("Missing HTTP proxy status")? {
+                    status @ 100..=199 if status != 101 => continue,
+                    200..=299 => return Ok(None),
+                    407 if !stale_retry => {
+                        let next_auth = proxy_authentication(response.headers, auth.as_ref())?;
+                        return Ok(Some((next_auth, reusable_proxy_body_length(&response))));
+                    }
+                    407 => bail!("HTTP proxy rejected authentication"),
+                    status => bail!("HTTP proxy CONNECT returned status {status}"),
+                }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                return Err(anyhow!("Cannot connect to http proxy. {err}"));
-            }
-            Err(_) => {
-                return Err(anyhow!("Cannot connect to http proxy. Proxy took too long to connect"));
-            }
+        })
+        .await
+        .context("HTTP proxy CONNECT timed out")?;
+        if reused
+            && exchange
+                .as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<io::Error>())
+                .is_some_and(|err| {
+                    matches!(
+                        err.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::NotConnected
+                    )
+                })
+        {
+            // The proxy may close the connection after delivering the 407 body.
+            drop(socket);
+            socket = open_proxy().await?;
+            reused = false;
+            continue;
+        }
+        let Some((next_auth, body_length)) = exchange? else {
+            info!("Http proxy accepted connection to remote host {}:{}", host, port);
+            return Ok(socket);
         };
 
-        static END_HTTP_RESPONSE: &[u8; 4] = b"\r\n\r\n"; // It is reversed from \r\n\r\n as we reverse scan the buffer
-        if buf.len() > 50 * 1024
-            || buf
-                .windows(END_HTTP_RESPONSE.len())
-                .any(|window| window == END_HTTP_RESPONSE)
-        {
-            break;
+        stale_retry = auth.replace(next_auth).is_some();
+        reused = false;
+        if let Some(length) = body_length {
+            let drained = timeout(
+                connect_timeout,
+                tokio::io::copy(&mut (&mut socket).take(length), &mut tokio::io::sink()),
+            )
+            .await;
+            reused = matches!(drained, Ok(Ok(n)) if n == length)
+                && socket
+                    .try_read(&mut [0])
+                    .is_err_and(|err| err.kind() == io::ErrorKind::WouldBlock);
+        }
+        if !reused {
+            drop(socket);
+            socket = open_proxy().await?;
         }
     }
+}
 
-    static OK_RESPONSE_10: &[u8] = b"HTTP/1.0 200 ";
-    static OK_RESPONSE_11: &[u8] = b"HTTP/1.1 200 ";
-    if !buf
-        .windows(OK_RESPONSE_10.len())
-        .any(|window| window == OK_RESPONSE_10 || window == OK_RESPONSE_11)
-    {
-        return Err(anyhow!(
-            "Cannot connect to http proxy. Proxy returned an invalid response: {}",
-            String::from_utf8_lossy(&buf)
-        ));
+const MAX_PROXY_RESPONSE_SIZE: usize = 50 * 1024;
+
+async fn read_proxy_head(socket: &mut TcpStream, head: &mut Vec<u8>) -> io::Result<()> {
+    head.clear();
+    let mut buffer = [0; 1024];
+    while head.len() < MAX_PROXY_RESPONSE_SIZE {
+        // Peek so bytes following the CONNECT headers stay in the returned socket.
+        let limit = buffer.len().min(MAX_PROXY_RESPONSE_SIZE - head.len());
+        let count = socket.peek(&mut buffer[..limit]).await?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "HTTP proxy closed the connection"));
+        }
+        let previous_len = head.len();
+        let scan_start = previous_len.saturating_sub(3);
+        head.extend_from_slice(&buffer[..count]);
+        let end = head[scan_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|offset| scan_start + offset + 4);
+        head.truncate(end.unwrap_or(head.len()));
+        socket.read_exact(&mut buffer[..head.len() - previous_len]).await?;
+        if end.is_some() {
+            return Ok(());
+        }
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "HTTP proxy response headers are too large",
+    ))
+}
 
-    debug!("Got response from proxy:\n{}", String::from_utf8_lossy(&buf));
-    info!("Http proxy accepted connection to remote host {}:{}", host, port);
-    Ok(socket)
+fn reusable_proxy_body_length(response: &httparse::Response<'_, '_>) -> Option<u64> {
+    let mut keep_alive = response.version == Some(1);
+    let mut length = None;
+    for header in response.headers.iter() {
+        if header.name.eq_ignore_ascii_case("connection") || header.name.eq_ignore_ascii_case("proxy-connection") {
+            for token in std::str::from_utf8(header.value).ok()?.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("close") {
+                    return None;
+                }
+                keep_alive |= token.eq_ignore_ascii_case("keep-alive");
+            }
+        } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        } else if header.name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !header.value.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            length = Some(std::str::from_utf8(header.value).ok()?.parse().ok()?);
+        }
+    }
+    length.filter(|&length| keep_alive && length <= MAX_PROXY_RESPONSE_SIZE as u64)
+}
+
+fn proxy_authentication(
+    headers: &[httparse::Header<'_>],
+    previous: Option<&PasswordClient>,
+) -> anyhow::Result<PasswordClient> {
+    let challenges = headers
+        .iter()
+        .filter(|header| header.name.eq_ignore_ascii_case("proxy-authenticate"))
+        .flat_map(|header| proxy_challenges(header.value));
+    let mut basic = None;
+    for challenge in challenges {
+        let Some((scheme, parameters)) = challenge.split_once(' ') else {
+            continue;
+        };
+        if !scheme.eq_ignore_ascii_case("Digest") && !scheme.eq_ignore_ascii_case("Basic") {
+            continue;
+        }
+        // http-auth expects exactly one space between the scheme and its parameters.
+        let challenge = format!("{scheme} {}", parameters.trim_start_matches(' '));
+        match PasswordClient::try_from(challenge.as_str()) {
+            Ok(PasswordClient::Digest(next))
+                if previous.is_none()
+                    || matches!(previous, Some(PasswordClient::Digest(old)) if next.stale() && next.nonce() != old.nonce()) =>
+            {
+                return Ok(PasswordClient::Digest(next));
+            }
+            Ok(auth @ PasswordClient::Basic(_)) if previous.is_none() && basic.is_none() => basic = Some(auth),
+            _ => {}
+        }
+    }
+    basic.context(if previous.is_some() {
+        "HTTP proxy rejected authentication"
+    } else {
+        "HTTP proxy did not offer supported authentication"
+    })
+}
+
+fn proxy_challenges(field: &[u8]) -> impl Iterator<Item = &str> {
+    // Skip quoted strings and comma runs followed by a parameter name and '='.
+    // This also lets us skip token68 challenges, which http-auth cannot parse.
+    static SEPARATOR: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?-u:"(?:[^"\\]|\\.)*"|(?:,[ \t]*)+(?:[!#$%&'*+.^_`|~0-9A-Za-z-]+[ \t]*=)?)"#)
+            .unwrap()
+    });
+    let mut start = 0;
+    SEPARATOR
+        .find_iter(field)
+        .filter_map(|m| (m.as_bytes().starts_with(b",") && !m.as_bytes().ends_with(b"=")).then_some(m.range()))
+        .chain(std::iter::once(field.len()..field.len()))
+        .filter_map(move |boundary| {
+            let challenge = &field[start..boundary.start];
+            start = boundary.end;
+            std::str::from_utf8(challenge).ok().map(str::trim)
+        })
+}
+
+fn proxy_authorization(auth: &mut PasswordClient, proxy: &Url, authority: &str) -> anyhow::Result<String> {
+    ensure!(
+        !proxy.username().is_empty() || proxy.password().is_some(),
+        "HTTP proxy requires credentials"
+    );
+    let username =
+        urlencoding::decode(proxy.username()).map_err(|_| anyhow!("Invalid HTTP proxy username encoding"))?;
+    let password = urlencoding::decode(proxy.password().unwrap_or_default())
+        .map_err(|_| anyhow!("Invalid HTTP proxy password encoding"))?;
+    auth.respond(&PasswordParams {
+        username: &username,
+        password: &password,
+        method: "CONNECT",
+        uri: authority,
+        body: Some(&[]),
+    })
+    .map_err(|_| anyhow!("Cannot generate HTTP proxy authorization"))
 }
 
 /// Size of the listen queue for incoming connections.
@@ -242,6 +400,72 @@ pub async fn run_server(bind: SocketAddr, ip_transparent: bool) -> Result<TcpLis
     }
 
     Ok(TcpListenerStream::new(listener))
+}
+
+#[cfg(test)]
+mod proxy_auth_tests {
+    use super::*;
+
+    #[test]
+    fn digest_proxy_auth_uses_connect_authority_and_defaults_to_md5() {
+        let challenge = r#"Digest realm="Organization Proxy", nonce="nonce", qop="auth", stale=false"#;
+        let challenges = [
+            b"Basic realm=\"proxy\", Negotiate YIIB==, Other realm=\"\xff\", ".as_slice(),
+            challenge.as_bytes(),
+        ]
+        .concat();
+        let headers = [httparse::Header {
+            name: "Proxy-Authenticate",
+            value: &challenges,
+        }];
+        let proxy = Url::parse("http://test%2Duser:test%40password@proxy.example").unwrap();
+        let mut auth = proxy_authentication(&headers, None).unwrap();
+        let authorization = proxy_authorization(&mut auth, &proxy, "[::1]:443").unwrap();
+
+        let response = http_auth::parse_challenges(&authorization).unwrap();
+        assert_eq!(response[0].scheme, "Digest");
+        let cnonce = response[0].params.iter().find(|(k, _)| *k == "cnonce").unwrap().1;
+        let challenge = http_auth::parse_challenges(challenge).unwrap();
+        let mut expected = http_auth::DigestClient::try_from(&challenge[0]).unwrap();
+        assert_eq!(expected.algorithm(), http_auth::digest::Algorithm::Md5);
+        let expected = expected
+            .respond_with_testing_cnonce(
+                &http_auth::PasswordParams {
+                    username: "test-user",
+                    password: "test@password",
+                    uri: "[::1]:443",
+                    method: "CONNECT",
+                    body: None,
+                },
+                cnonce.as_escaped(),
+            )
+            .unwrap();
+        assert_eq!(authorization, expected);
+    }
+
+    #[test]
+    fn digest_proxy_auth_retries_only_with_a_new_stale_nonce() {
+        let select = |value: &[u8], previous: Option<&http_auth::PasswordClient>| {
+            proxy_authentication(
+                &[httparse::Header {
+                    name: "Proxy-Authenticate",
+                    value,
+                }],
+                previous,
+            )
+        };
+        let auth = select(br#"Digest realm="proxy", nonce="old""#, None).unwrap();
+        assert!(
+            select(
+                br#"Digest realm="proxy", nonce="old", Digest  realm="proxy",, nonce="new", stale=true"#,
+                Some(&auth)
+            )
+            .is_ok()
+        );
+        assert!(select(br#"Digest realm="proxy", nonce="old", stale=true"#, Some(&auth)).is_err());
+        assert!(select(br#"Digest realm="proxy", nonce="new", stale=false"#, Some(&auth)).is_err());
+        assert!(select(br#"Basic realm="proxy""#, Some(&auth)).is_err());
+    }
 }
 
 // there is no docker on OpenBSD
