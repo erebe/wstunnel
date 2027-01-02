@@ -11,7 +11,7 @@ use crate::tunnel::downstream_listeners::{
 use crate::tunnel::server::handler_http2::http_server_upgrade;
 use crate::tunnel::server::handler_websocket::ws_server_upgrade;
 use crate::tunnel::server::handler_webtransport;
-use crate::tunnel::server::reverse_tunnel::ReverseTunnelServer;
+use crate::tunnel::server::reverse_tunnel::{ReverseTunnelServer, ReverseWaiter};
 use crate::tunnel::server::utils::{
     HttpResponse, bad_request, extract_authorization, extract_path_prefix, extract_tunnel_info,
     extract_x_forwarded_for, find_mapped_port, validate_tunnel,
@@ -70,6 +70,27 @@ pub struct ServerConfig {
     pub enable_webtransport: bool,
 }
 
+pub(super) struct ReverseTcpWaiter(ReverseWaiter<TcpDownstreamListener>);
+
+impl ReverseTcpWaiter {
+    pub(super) async fn accept(
+        self,
+    ) -> anyhow::Result<(Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>)> {
+        let ((rx, tx), _) = self.0.accept().await?;
+        Ok((Box::pin(rx), Box::pin(tx)))
+    }
+}
+
+pub(super) enum PreparedTunnel {
+    Connected(
+        RemoteAddr,
+        Pin<Box<dyn AsyncRead + Send>>,
+        Pin<Box<dyn AsyncWrite + Send>>,
+        bool,
+    ),
+    Waiting(ReverseTcpWaiter),
+}
+
 #[derive(Clone)]
 pub struct Server<E: crate::TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<ServerConfig>,
@@ -93,7 +114,7 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         &self,
         restrictions: Arc<RestrictionsRules>,
         restrict_path_prefix: Option<String>,
-        mut client_addr: SocketAddr,
+        client_addr: SocketAddr,
         req: &Request<B>,
     ) -> Result<
         (
@@ -104,6 +125,23 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         ),
         HttpResponse,
     > {
+        match self
+            .prepare_tunnel(restrictions, restrict_path_prefix, client_addr, req, false)
+            .await?
+        {
+            PreparedTunnel::Connected(remote, rx, tx, cookie) => Ok((remote, rx, tx, cookie)),
+            PreparedTunnel::Waiting(_) => unreachable!("persistent mode disabled"),
+        }
+    }
+
+    pub(super) async fn prepare_tunnel<B>(
+        &self,
+        restrictions: Arc<RestrictionsRules>,
+        restrict_path_prefix: Option<String>,
+        mut client_addr: SocketAddr,
+        req: &Request<B>,
+        persistent_reverse_tcp: bool,
+    ) -> Result<PreparedTunnel, HttpResponse> {
         if let Some((x_forward_for, x_forward_for_str)) = extract_x_forwarded_for(req) {
             info!("Request X-Forwarded-For: {x_forward_for:?}");
             Span::current().record("forwarded_for", x_forward_for_str);
@@ -143,6 +181,17 @@ impl<E: crate::TokioExecutorRef> Server<E> {
         })?;
         info!("Tunnel accepted due to matched restriction: {}", restriction.name);
 
+        if persistent_reverse_tcp && matches!(remote.protocol, LocalProtocol::ReverseTcp) {
+            return self
+                .prepare_reverse_tcp(restriction, remote)
+                .await
+                .map(|waiter| PreparedTunnel::Waiting(ReverseTcpWaiter(waiter)))
+                .map_err(|err| {
+                    warn!("Cannot prepare reverse TCP listener: {err} {}", req.uri());
+                    bad_request()
+                });
+        }
+
         let req_protocol = remote.protocol.clone();
         let inject_cookie = req_protocol.is_dynamic_reverse_tunnel();
         let tunnel = self
@@ -155,7 +204,30 @@ impl<E: crate::TokioExecutorRef> Server<E> {
 
         let (remote_addr, local_rx, local_tx) = tunnel;
         info!("connected to {:?} {}:{}", req_protocol, remote_addr.host, remote_addr.port);
-        Ok((remote_addr, local_rx, local_tx, inject_cookie))
+        Ok(PreparedTunnel::Connected(remote_addr, local_rx, local_tx, inject_cookie))
+    }
+
+    async fn prepare_reverse_tcp(
+        &self,
+        restriction: &RestrictionConfig,
+        remote: RemoteAddr,
+    ) -> anyhow::Result<ReverseWaiter<TcpDownstreamListener>> {
+        // Both protocols must share the same listener and visitor queue during rolling upgrades.
+        static SERVERS: LazyLock<ReverseTunnelServer<TcpDownstreamListener>> = LazyLock::new(ReverseTunnelServer::new);
+        // Serialize lookup + bind, never the wait for a visitor. Concurrent first requests
+        // for the same port must not race to bind separate listeners.
+        static BIND: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let local_srv = (remote.host, find_mapped_port(remote.port, restriction));
+        let bind = try_to_sock_addr(local_srv.clone())?;
+        let _guard = BIND.lock().await;
+        SERVERS
+            .prepare_listener(
+                &self.executor,
+                bind,
+                self.config.remote_server_idle_timeout,
+                TcpDownstreamListener::new(bind, local_srv, false),
+            )
+            .await
     }
 
     async fn exec_tunnel(
@@ -221,20 +293,10 @@ impl<E: crate::TokioExecutorRef> Server<E> {
                 Ok((remote, Box::pin(rx), Box::pin(tx)))
             }
             LocalProtocol::ReverseTcp => {
-                static SERVERS: LazyLock<ReverseTunnelServer<TcpDownstreamListener>> =
-                    LazyLock::new(ReverseTunnelServer::new);
-
-                let remote_port = find_mapped_port(remote.port, restriction);
-                let local_srv = (remote.host, remote_port);
-                let bind = try_to_sock_addr(local_srv.clone())?;
-                let listening_server = async { TcpDownstreamListener::new(bind, local_srv.clone(), false).await };
-                let ((local_rx, local_tx), remote) = SERVERS
-                    .run_listening_server(
-                        &self.executor,
-                        bind,
-                        self.config.remote_server_idle_timeout,
-                        listening_server,
-                    )
+                let ((local_rx, local_tx), remote) = self
+                    .prepare_reverse_tcp(restriction, remote)
+                    .await?
+                    .accept_with_timeout(self.config.remote_server_idle_timeout)
                     .await?;
 
                 Ok((remote, Box::pin(local_rx), Box::pin(local_tx)))
